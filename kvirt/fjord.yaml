@@ -106,6 +106,12 @@ rules:
   - update
   - patch
   - delete
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -345,6 +351,10 @@ spec:
     nodePort: 30080
     port: 80
     targetPort: http
+  - name: https
+    nodePort: 30443
+    port: 443
+    targetPort: https
   selector:
     app.kubernetes.io/name: fjord-web
   type: NodePort
@@ -430,7 +440,7 @@ spec:
           value: "true"
         - name: FJORD_OVN_EXTERNAL_NETWORK
           value: ovn-vpc-external-network
-        image: ghcr.io/vldskj/fjord-api:6a8684a357c02c7d0489335bc005bc59f42c4730
+        image: ghcr.io/vldskj/fjord-api:6d0d521316732c3e76f769351a6a9746965c7c89
         imagePullPolicy: IfNotPresent
         name: api
         ports:
@@ -502,12 +512,14 @@ spec:
                 operator: DoesNotExist
             weight: 100
       containers:
-      - image: ghcr.io/vldskj/fjord-web:6a8684a357c02c7d0489335bc005bc59f42c4730
+      - image: ghcr.io/vldskj/fjord-web:6d0d521316732c3e76f769351a6a9746965c7c89
         imagePullPolicy: IfNotPresent
         name: web
         ports:
         - containerPort: 80
           name: http
+        - containerPort: 443
+          name: https
         readinessProbe:
           httpGet:
             path: /
@@ -517,6 +529,15 @@ spec:
           requests:
             cpu: 20m
             memory: 32Mi
+        volumeMounts:
+        - mountPath: /etc/nginx/tls
+          name: tls
+          readOnly: true
+      volumes:
+      - name: tls
+        secret:
+          optional: true
+          secretName: fjord-web-tls
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -529,6 +550,9 @@ spec:
     spec:
       backoffLimit: 2
       template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: fjord-postgres-backup
         spec:
           containers:
           - command:
@@ -602,6 +626,89 @@ spec:
           k8s-app: kube-dns
   podSelector: {}
   policyTypes:
+  - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: fjord-api
+  namespace: fjord-system
+spec:
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: fjord-web
+    ports:
+    - port: 8080
+      protocol: TCP
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: fjord-api
+  policyTypes:
+  - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: fjord-postgres
+  namespace: fjord-system
+spec:
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: fjord-api
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: fjord-postgres-backup
+    ports:
+    - port: 5432
+      protocol: TCP
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: fjord-postgres
+  policyTypes:
+  - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: fjord-vms-on-pod-network
+  namespace: fjord-vms
+spec:
+  egress:
+  - ports:
+    - port: 53
+      protocol: UDP
+    - port: 53
+      protocol: TCP
+    to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+  - to:
+    - ipBlock:
+        cidr: 0.0.0.0/0
+        except:
+        - 0.0.0.0/8
+        - 10.0.0.0/8
+        - 100.64.0.0/10
+        - 127.0.0.0/8
+        - 169.254.0.0/16
+        - 172.16.0.0/12
+        - 192.168.0.0/16
+        - 198.18.0.0/15
+        - 224.0.0.0/4
+        - 240.0.0.0/4
+  podSelector:
+    matchLabels:
+      kubevirt.io: virt-launcher
+  policyTypes:
+  - Ingress
   - Egress
 ---
 apiVersion: networking.k8s.io/v1
