@@ -40,6 +40,8 @@ var ErrNoKubeconfig = errors.New("the cluster has no kubeconfig yet")
 type ControlPlanes struct {
 	client    dynamic.Interface
 	namespace string
+	// dial opens a user's cluster with its kubeconfig; see dialTenant.
+	dial func(kubeconfig []byte) (dynamic.Interface, string, error)
 }
 
 func NewControlPlanes(namespace, kubeconfigPath string) (*ControlPlanes, error) {
@@ -51,7 +53,7 @@ func NewControlPlanes(namespace, kubeconfigPath string) (*ControlPlanes, error) 
 	if err != nil {
 		return nil, err
 	}
-	return &ControlPlanes{client: client, namespace: namespace}, nil
+	return &ControlPlanes{client: client, namespace: namespace, dial: dialTenant}, nil
 }
 
 // Available says whether the cluster can run control planes. It asks every time, so installing Kamaji later needs

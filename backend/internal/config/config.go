@@ -68,6 +68,8 @@ type Config struct {
 	KubernetesNamespace   string
 	KubernetesVersions    string
 	KubernetesMaxClusters string
+	// KubernetesWorkerImage is the URL of the Ubuntu 24.04 cloud image workers start from.
+	KubernetesWorkerImage string
 	// SnapshotClass is the VolumeSnapshotClass volume snapshots use; empty uses the cluster's default.
 	SnapshotClass string
 	// ImageUploadMax is the largest image file an upload may register, in bytes; see ImageUploadMaxBytes.
@@ -99,6 +101,7 @@ func Load() Config {
 		KubernetesNamespace:        env("FJORD_KUBERNETES_NAMESPACE", "fjord-kubernetes"),
 		KubernetesVersions:         env("FJORD_KUBERNETES_VERSIONS", ""),
 		KubernetesMaxClusters:      env("FJORD_KUBERNETES_MAX_CLUSTERS", "5"),
+		KubernetesWorkerImage:      env("FJORD_KUBERNETES_WORKER_IMAGE", "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"),
 		VPCDNSImage:                env("FJORD_VPC_DNS_IMAGE", "registry.k8s.io/coredns/coredns:v1.12.1"),
 		VPCDNSAddress:              env("FJORD_VPC_DNS_ADDRESS", "198.18.0.53"),
 		EgressBlockedCIDRs:         env("FJORD_EGRESS_BLOCKED_CIDRS", "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10"),

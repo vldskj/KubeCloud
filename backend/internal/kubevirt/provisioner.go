@@ -81,9 +81,13 @@ func (p *Provisioner) CreateVirtualMachine(ctx context.Context, plan domain.Virt
 	if p == nil || p.applier == nil {
 		return errors.New("kubevirt applier is not configured")
 	}
-	resources := BuildResources(p.namespace, p.storageClassName, plan)
-	if plan.Subnet != nil {
-		p.applySubnetDNS(resources.VirtualMachine, plan.VPCDNS)
+	return p.create(ctx, BuildResources(p.namespace, p.storageClassName, plan), plan.Subnet != nil, plan.VPCDNS)
+}
+
+// create makes the objects of a VM; inSubnet and vpcDNS say where it is and what it asks for names.
+func (p *Provisioner) create(ctx context.Context, resources Resources, inSubnet, vpcDNS bool) error {
+	if inSubnet {
+		p.applySubnetDNS(resources.VirtualMachine, vpcDNS)
 	}
 	for _, dv := range append([]map[string]any{resources.DataVolume}, resources.CDROMs...) {
 		if p.diskAccessMode != "" {

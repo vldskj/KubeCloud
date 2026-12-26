@@ -171,7 +171,8 @@ func main() {
 			if err != nil {
 				log.Fatalf("kubernetes setup failed: %v", err)
 			}
-			deps.Kubernetes = &httpapi.Kubernetes{Store: db, ControlPlanes: controlPlanes, Links: networkProvisioner, Versions: versions, MaxClusters: maxClusters}
+			deps.Kubernetes = &httpapi.Kubernetes{Store: db, ControlPlanes: controlPlanes, Tenants: controlPlanes, Links: networkProvisioner,
+				Workers: kubevirt.NewKubernetesWorkers(provisioner, statusReader, cfg.KubernetesWorkerImage), Versions: versions, MaxClusters: maxClusters}
 			log.Printf("kubernetes clusters: versions=%v", versions)
 			go deleteLeftoverFloatingIPs(networkProvisioner, db, time.Minute)
 			log.Printf("floating ips: range=%q", cfg.FloatingIPRange)

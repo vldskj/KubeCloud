@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/vldskj/fjord-cloud/backend/internal/domain"
@@ -100,6 +101,44 @@ func TestKubernetesClusterLifecycle(t *testing.T) {
 	}
 	if _, err := db.MarkKubernetesClusterDeleting(ctx, "data", k.ID); !errors.Is(err, ErrNotFound) {
 		t.Errorf("delete another project's: %v", err)
+	}
+	for range 2 {
+		if err := db.CreateKubernetesWorker(ctx, k.ID, "v1.37.0"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := db.GetKubernetesCluster(ctx, "platform", k.ID)
+	if err != nil || len(got.Workers) != 2 || got.Workers[0].Status != domain.KubernetesWorkerCreating || !strings.HasPrefix(got.Workers[0].ID, k.ID+"-") {
+		t.Fatalf("workers: %+v, %v", got.Workers, err)
+	}
+	first, second := got.Workers[0].ID, got.Workers[1].ID
+	for _, err := range []error{
+		db.SetKubernetesWorkerNode(ctx, first, true, true), db.SetKubernetesWorkerNode(ctx, first, false, false),
+		db.MarkKubernetesWorkerDeleting(ctx, second),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	all, err := db.ListAllKubernetesClusters(ctx)
+	i := slices.IndexFunc(all, func(c domain.KubernetesCluster) bool { return c.ID == k.ID })
+	if err != nil || i < 0 || len(all[i].Workers) != 2 || all[i].Workers[0].Status != domain.KubernetesWorkerNotReady || all[i].Workers[1].Status != domain.KubernetesWorkerDeleting {
+		t.Fatalf("workers later: %+v, %v", all, err)
+	}
+	since := all[i].Workers[1].DeletingAt
+	if err := db.MarkKubernetesWorkerDeleting(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := db.GetKubernetesCluster(ctx, "platform", k.ID); !got.Workers[1].DeletingAt.Equal(since) {
+		t.Error("asking again starts the time to leave anew")
+	}
+	if err := db.DeleteKubernetesCluster(ctx, k.ID); err == nil {
+		t.Error("a cluster went before its workers")
+	}
+	for _, id := range []string{first, second} {
+		if err := db.DeleteKubernetesWorker(ctx, id); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for range 2 {
 		if got, err := db.MarkKubernetesClusterDeleting(ctx, "platform", k.ID); err != nil || !got.Deleting {
