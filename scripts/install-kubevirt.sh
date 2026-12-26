@@ -7,6 +7,21 @@ source "$SCRIPT_DIR/lib/common.sh"
 
 require_kubectl
 
+# UEFI VMs (Windows) keep their firmware variables and TPM in a volume of this storage class. Without it and
+# without a default storage class, KubeVirt cannot start them.
+set_vm_state_storage_class() {
+  local class="${KUBEVIRT_VM_STATE_STORAGE_CLASS:-}"
+  if [ -z "$class" ]; then
+    warn "KUBEVIRT_VM_STATE_STORAGE_CLASS is not set; UEFI VMs need it unless the cluster has a default storage class"
+    return 0
+  fi
+  kubectl get storageclass "$class" >/dev/null 2>&1 || die "Storage class $class for VM state does not exist"
+  info "KubeVirt keeps VM state in storage class $class"
+  kubectl -n kubevirt patch kv kubevirt --type merge \
+    -p "{\"spec\":{\"configuration\":{\"vmStateStorageClass\":\"$class\"}}}" \
+    || die "Failed to set vmStateStorageClass"
+}
+
 KUBEVIRT_VERSION_EXPLICIT=false
 if [ "${KUBEVIRT_VERSION+x}" = "x" ]; then
   KUBEVIRT_VERSION_EXPLICIT=true
@@ -19,6 +34,7 @@ if kubectl -n kubevirt get kv kubevirt >/dev/null 2>&1; then
     kubectl -n kubevirt get kv kubevirt -o wide || warn "Failed to print current KubeVirt status"
     info "KubeVirt pods:"
     kubectl get pods -n kubevirt -o wide || warn "Failed to list KubeVirt pods"
+    set_vm_state_storage_class
     exit 0
   fi
   warn "KubeVirt is already installed; applying manifests for KUBEVIRT_VERSION may upgrade or reconcile the installation"
@@ -54,5 +70,7 @@ kubectl -n kubevirt wait kv kubevirt --for=condition=Available --timeout="${KUBE
 
 info "KubeVirt pods:"
 kubectl get pods -n kubevirt -o wide || die "Failed to list KubeVirt pods"
+
+set_vm_state_storage_class
 
 info "KubeVirt installation completed"

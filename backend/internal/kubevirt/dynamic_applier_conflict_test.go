@@ -44,3 +44,20 @@ func TestApplyRetriesUpdateOnConflict(t *testing.T) {
 		t.Fatalf("updates = %d, want 2", updates)
 	}
 }
+
+// What belongs to a new object is made with its UID.
+func TestApplyTellsTheUIDOfANewObject(t *testing.T) {
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	client.PrependReactor("create", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		created := action.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
+		created.SetUID("new-uid")
+		return true, created, nil
+	})
+	secret := map[string]any{"apiVersion": "v1", "kind": "Secret", "metadata": map[string]any{"name": "s", "namespace": "fjord-vms"}}
+	if err := (&DynamicApplier{client: client}).Apply(context.Background(), secret); err != nil {
+		t.Fatal(err)
+	}
+	if uid := secret["metadata"].(map[string]any)["uid"]; uid != "new-uid" {
+		t.Errorf("uid %v", uid)
+	}
+}

@@ -29,7 +29,7 @@ func TestProjectLeftovers(t *testing.T) {
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
 		{Group: "kubevirt.io", Version: "v1", Resource: "virtualmachines"}: "VirtualMachineList",
 		dataVolumeGVR: "DataVolumeList", pvcGVR: "PersistentVolumeClaimList", volumeSnapshotGVR: "VolumeSnapshotList",
-		deployments: "DeploymentList", ovnVPCs: "VpcList", ovnSubnets: "SubnetList",
+		deployments: "DeploymentList", ovnVPCs: "VpcList", ovnSubnets: "SubnetList", tenantControlPlanes: "TenantControlPlaneList",
 	},
 		object("kubevirt.io/v1", "VirtualMachine", "vms", "web-v", "web", nil),
 		object("kubevirt.io/v1", "VirtualMachine", "vms", "data-v", "data", nil),
@@ -39,6 +39,7 @@ func TestProjectLeftovers(t *testing.T) {
 			u.SetOwnerReferences([]metav1.OwnerReference{{Kind: "DataVolume", Name: "web-d"}})
 		}),
 		object("v1", "PersistentVolumeClaim", "vms", "web-alone", "web", nil),
+		object("kamaji.clastix.io/v1alpha1", "TenantControlPlane", "k8s", "k8s-1", "web", nil),
 		object("kubeovn.io/v1", "Vpc", "", "fjord-vpc-web-n", "web", nil),
 		object("kubeovn.io/v1", "Subnet", "", "fjord-subnet-web-n-a", "web", nil),
 	)
@@ -46,19 +47,19 @@ func TestProjectLeftovers(t *testing.T) {
 		return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "volumesnapshots"}, "")
 	})
 	r := NewStatusReader("vms", "", client)
-	got, err := r.ProjectLeftovers(context.Background(), "web")
-	want := []string{"VirtualMachine web-v", "DataVolume web-d", "PersistentVolumeClaim web-alone", "Vpc fjord-vpc-web-n", "Subnet fjord-subnet-web-n-a"}
+	got, err := r.ProjectLeftovers(context.Background(), "k8s", "web")
+	want := []string{"VirtualMachine web-v", "DataVolume web-d", "PersistentVolumeClaim web-alone", "TenantControlPlane k8s-1", "Vpc fjord-vpc-web-n", "Subnet fjord-subnet-web-n-a"}
 	if err != nil || !slices.Equal(got, want) {
 		t.Errorf("%v %v, want %v", got, err, want)
 	}
-	if got, err := r.ProjectLeftovers(context.Background(), "empty"); err != nil || len(got) != 0 {
+	if got, err := r.ProjectLeftovers(context.Background(), "k8s", "empty"); err != nil || len(got) != 0 {
 		t.Errorf("another project: %v %v", got, err)
 	}
 	client.PrependReactor("list", "vpcs", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, errors.New("no answer") })
-	if _, err := r.ProjectLeftovers(context.Background(), "web"); err == nil {
+	if _, err := r.ProjectLeftovers(context.Background(), "k8s", "web"); err == nil {
 		t.Error("a cluster that does not answer counts as empty")
 	}
-	if _, err := (*StatusReader)(nil).ProjectLeftovers(context.Background(), "web"); err == nil {
+	if _, err := (*StatusReader)(nil).ProjectLeftovers(context.Background(), "k8s", "web"); err == nil {
 		t.Error("no client counts as empty")
 	}
 }

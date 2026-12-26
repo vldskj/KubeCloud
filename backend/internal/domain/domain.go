@@ -96,6 +96,16 @@ type CreateImageInput struct {
 	Firmware string
 }
 
+// CreateUploadImageInput registers an image whose file the browser uploads next. VirtualSizeBytes is read from
+// a qcow2 header, or is the file's size.
+type CreateUploadImageInput struct {
+	Name             string
+	OSType           string
+	Format           string // ImageFormatDisk (default) or ImageFormatISO
+	FileName         string
+	VirtualSizeBytes int64
+}
+
 // CreateSnapshotImageInput makes a project image from a root disk snapshot.
 type CreateSnapshotImageInput struct {
 	Name     string
@@ -174,6 +184,13 @@ type VirtualMachine struct {
 	// RevertingTo is the snapshot the root disk is being reverted to; RevertError is why the last revert failed.
 	RevertingTo string `json:"revertingTo,omitempty"`
 	RevertError string `json:"revertError,omitempty"`
+	// OSType and Firmware are what the VM runs and boots with: copied from its image, or chosen for an ISO install.
+	OSType   string `json:"osType"`
+	Firmware string `json:"firmware"`
+	// For a VM installed from an ISO (ImageID is the install ISO): whether the install ISO is still in its
+	// CD-ROM, and the driver ISO in the second CD-ROM, if any.
+	InstallISOAttached bool   `json:"installIsoAttached"`
+	DriverISOImageID   string `json:"driverIsoImageId,omitempty"`
 }
 
 type CreateVirtualMachineInput struct {
@@ -188,6 +205,15 @@ type CreateVirtualMachineInput struct {
 	// SecurityGroupIDs are groups in the subnet's VPC; empty attaches the VPC's default group.
 	SecurityGroupIDs []string
 	CloudInit        *CloudInitConfig
+	// Boot installs from an ISO onto a blank root disk, in place of ImageID; CloudInit is not used then.
+	Boot *BootFromISO
+}
+
+// BootFromISO is an ISO install: the install ISO, an optional driver ISO (Windows' virtio drivers) and the OS.
+type BootFromISO struct {
+	ISO       string
+	DriverISO string
+	OSType    string
 }
 
 // MachineSize is a VM size entered by the user (직접 입력) instead of picked from the machine types.
@@ -223,6 +249,9 @@ type VirtualMachineProvisioningPlan struct {
 	CloudInit      *CloudInitConfig
 	// Volumes are attached from the start.
 	Volumes []Volume
+	// InstallISO and DriverISO are set for an ISO install: the root disk is blank and they go in CD-ROMs.
+	InstallISO *Image
+	DriverISO  *Image
 }
 
 type VirtualMachineDetail struct {

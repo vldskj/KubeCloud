@@ -32,7 +32,9 @@ def fail(message):
 
 def kubectl(*args, stdin=None):
     command = shlex.split(os.environ.get("FJORD_KUBECTL", "kubectl")) + ["-n", "fjord-system", *args]
-    result = subprocess.run(command, input=stdin, stdout=subprocess.PIPE, text=True)
+    # Without an input of its own kubectl, over SSH, would take what is meant for the command that comes after.
+    source = {"stdin": subprocess.DEVNULL} if stdin is None else {"input": stdin}
+    result = subprocess.run(command, stdout=subprocess.PIPE, text=True, **source)
     if result.returncode != 0:
         fail(f"kubectl {args[0]} {args[1]} failed")
     return result.stdout

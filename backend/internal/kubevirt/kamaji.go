@@ -40,6 +40,8 @@ var ErrNoKubeconfig = errors.New("the cluster has no kubeconfig yet")
 type ControlPlanes struct {
 	client    dynamic.Interface
 	namespace string
+	// dial opens a user's cluster with its kubeconfig; see dialTenant.
+	dial func(kubeconfig []byte) (dynamic.Interface, string, error)
 }
 
 func NewControlPlanes(namespace, kubeconfigPath string) (*ControlPlanes, error) {
@@ -51,7 +53,7 @@ func NewControlPlanes(namespace, kubeconfigPath string) (*ControlPlanes, error) 
 	if err != nil {
 		return nil, err
 	}
-	return &ControlPlanes{client: client, namespace: namespace}, nil
+	return &ControlPlanes{client: client, namespace: namespace, dial: dialTenant}, nil
 }
 
 // Available says whether the cluster can run control planes. It asks every time, so installing Kamaji later needs
@@ -68,6 +70,9 @@ func (c *ControlPlanes) resources() dynamic.ResourceInterface {
 	return c.client.Resource(tenantControlPlanes).Namespace(c.namespace)
 }
 
+// ErrControlPlaneRefused is in the error of Apply when a new or changed control plane was not taken.
+var ErrControlPlaneRefused = errors.New("the control plane was not taken")
+
 // Apply makes a control plane, or brings the version and the number of replicas of one that exists up to date.
 // Nothing else of it can change. It reads first: while Kamaji is down every write is refused, also one that would
 // find the object there, and clusters that need no change are fine then.
@@ -77,7 +82,7 @@ func (c *ControlPlanes) Apply(ctx context.Context, cp domain.KubernetesControlPl
 		current, err := c.resources().Get(ctx, cp.ID, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
 			if _, err := c.resources().Create(ctx, &unstructured.Unstructured{Object: buildTenantControlPlane(c.namespace, cp)}, metav1.CreateOptions{}); err != nil {
-				return fmt.Errorf("create control plane: %w", err)
+				return fmt.Errorf("create control plane: %w: %w", ErrControlPlaneRefused, err)
 			}
 			return nil
 		}
@@ -99,8 +104,10 @@ func (c *ControlPlanes) Apply(ctx context.Context, cp domain.KubernetesControlPl
 		if err := unstructured.SetNestedField(current.Object, int64(cp.Replicas), "spec", "controlPlane", "deployment", "replicas"); err != nil {
 			return err
 		}
-		if _, err := c.resources().Update(ctx, current, metav1.UpdateOptions{}); err != nil {
+		if _, err := c.resources().Update(ctx, current, metav1.UpdateOptions{}); apierrors.IsConflict(err) {
 			return fmt.Errorf("update control plane: %w", err)
+		} else if err != nil {
+			return fmt.Errorf("update control plane: %w: %w", ErrControlPlaneRefused, err)
 		}
 		return nil
 	})

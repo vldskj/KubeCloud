@@ -31,6 +31,11 @@ export function VMCreate() {
 
   const [name, setName] = useState("");
   const [imageId, setImageId] = useState("");
+  // "iso" installs from an ISO onto a blank root disk instead of copying a disk image.
+  const [bootMode, setBootMode] = useState<"image" | "iso">("image");
+  const [isoId, setIsoId] = useState("");
+  const [osType, setOsType] = useState<"linux" | "windows">("linux");
+  const [driverIsoId, setDriverIsoId] = useState("");
   const [machineTypeId, setMachineTypeId] = useState("");
   // "custom" enters the size instead of picking a machine type, when an admin allows it.
   const [sizeMode, setSizeMode] = useState<"list" | "custom">("list");
@@ -48,12 +53,19 @@ export function VMCreate() {
   const [sshKey, setSshKey] = useState("");
   const [newVolumes, setNewVolumes] = useState<Array<{ key: number; name: string; size: string }>>([]);
 
-  const allImages = images.data ?? [];
+  // An install ISO is not a disk; ISO installs come with their own choice.
+  const allImages = (images.data ?? []).filter((item) => item.format !== "iso");
   const image = allImages.find((item) => item.id === imageId && item.status === "Ready");
+  // An ISO goes in a CD-ROM as a copy of its cache, so it needs that cache ready.
+  const isoReady = (item: Image) => item.status === "Ready" && item.cacheStatus === "Ready";
+  const allIsos = (images.data ?? []).filter((item) => item.format === "iso");
+  const fromIso = bootMode === "iso";
+  const iso = allIsos.find((item) => item.id === isoId && isoReady(item));
+  const driverIso = osType === "windows" ? allIsos.find((item) => item.id === driverIsoId && item.id !== iso?.id && isoReady(item)) : undefined;
   // The smallest root disk that holds the image: a disk cloned from the image cache is at least the cache, a
-  // whole number of GiB (as the API checks).
-  const imageDisk = image?.minRootDiskBytes ?? 0;
-  const minDisk = image?.cacheStatus === "Ready" ? Math.ceil(imageDisk / GIB) * GIB : imageDisk;
+  // whole number of GiB (as the API checks). An ISO install starts from a blank disk.
+  const imageDisk = fromIso ? 0 : image?.minRootDiskBytes ?? 0;
+  const minDisk = !fromIso && image?.cacheStatus === "Ready" ? Math.ceil(imageDisk / GIB) * GIB : imageDisk;
   const fits = (machineType: MachineType) => machineType.rootDiskBytes >= minDisk;
   const machineTypeList = machineTypes.data ?? [];
   const machineType = machineTypeList.find((item) => item.id === machineTypeId);
@@ -87,6 +99,16 @@ export function VMCreate() {
     }
   }, [allImages, image, imageId]);
   useEffect(() => {
+    if (!iso) {
+      const firstReady = allIsos.find(isoReady);
+      if (firstReady && firstReady.id !== isoId) {
+        setIsoId(firstReady.id);
+      }
+    }
+    // isoReady is the same function each render in effect.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allIsos, iso, isoId]);
+  useEffect(() => {
     if (machineTypeList.length > 0 && (!machineType || !fits(machineType))) {
       const next = machineTypeList.find(fits);
       if (next && next.id !== machineTypeId) {
@@ -110,16 +132,18 @@ export function VMCreate() {
     mutationFn: () =>
       api.createVM(projectId, {
         name: name.trim(),
-        imageId,
+        ...(fromIso && iso ? { boot: { iso: iso.id, driverIso: driverIso?.id, osType } } : { imageId }),
         ...(useCustom ? { custom: customSize } : { machineTypeId }),
         subnetId: subnet?.id,
         privateIp: subnet ? privateIp.trim() || undefined : undefined,
         securityGroupIds: subnet && groupIds ? pickedGroups.map((group) => group.id) : undefined,
-        cloudInit: {
-          username: username.trim() || undefined,
-          password: password || undefined,
-          sshPublicKey: sshKey.trim() || undefined,
-        },
+        cloudInit: fromIso
+          ? undefined
+          : {
+              username: username.trim() || undefined,
+              password: password || undefined,
+              sshPublicKey: sshKey.trim() || undefined,
+            },
         volumes: newVolumes.length ? newVolumes.map((v) => ({ name: v.name.trim(), sizeGiB: Number(v.size) })) : undefined,
       }),
     onSuccess: (vm) => {
@@ -138,7 +162,7 @@ export function VMCreate() {
     (v, i) => v.name.trim() !== "" && !volumeNameError(t, v.name) && !volumeSizeError(t, v.size) && volumeNames.indexOf(v.name.trim()) === i,
   );
   const volumeGiB = newVolumes.reduce((sum, v) => sum + (Number(v.size) || 0), 0);
-  const canCreate = name.trim() !== "" && Boolean(image) && Boolean(size) && !subnetMissing && !privateIpInvalid && !groupsMissing && volumesValid;
+  const canCreate = name.trim() !== "" && Boolean(fromIso ? iso : image) && Boolean(size) && !subnetMissing && !privateIpInvalid && !groupsMissing && volumesValid;
   const setVolume = (key: number, change: Partial<{ name: string; size: string }>) =>
     setNewVolumes(newVolumes.map((v) => (v.key === key ? { ...v, ...change } : v)));
 
@@ -149,10 +173,13 @@ export function VMCreate() {
     }
   }
 
+  const choices = fromIso ? allIsos : allImages;
   const groups: Array<{ label: string; items: Image[] }> = [
-    { label: t.createPublicImages, items: allImages.filter((item) => item.scope === "public") },
-    { label: `${t.createProjectImages} · ${projectName}`, items: allImages.filter((item) => item.scope === "project") },
+    { label: t.createPublicImages, items: choices.filter((item) => item.scope === "public") },
+    { label: `${t.createProjectImages} · ${projectName}`, items: choices.filter((item) => item.scope === "project") },
   ];
+  const pickedId = fromIso ? isoId : imageId;
+  const usable = (item: Image) => (fromIso ? isoReady(item) : item.status === "Ready");
 
   return (
     <form onSubmit={submit} className="stack">
@@ -179,7 +206,16 @@ export function VMCreate() {
             title={<Step n={2}>{t.createStepImage}</Step>}
             actions={<Link to={projectPath(projectId, "images")}>{t.createRegisterImage}</Link>}
           >
-            {allImages.length === 0 && !images.isLoading && <Alert tone="warning">{t.createNoImages}</Alert>}
+            <Tabs
+              label={t.createStepImage}
+              tabs={[
+                { value: "image", label: t.createBootImage },
+                { value: "iso", label: t.createBootIso },
+              ]}
+              value={bootMode}
+              onChange={setBootMode}
+            />
+            {!images.isLoading && !choices.some(usable) && <Alert tone="warning">{fromIso ? t.createNoIsos : t.createNoImages}</Alert>}
             {groups.map(
               (group) =>
                 group.items.length > 0 && (
@@ -190,25 +226,26 @@ export function VMCreate() {
                         <label className="choice" key={item.id}>
                           <input
                             type="radio"
-                            name="image"
+                            name={fromIso ? "iso" : "image"}
                             value={item.id}
-                            checked={item.id === imageId}
-                            disabled={item.status !== "Ready"}
-                            onChange={() => setImageId(item.id)}
+                            checked={item.id === pickedId}
+                            disabled={!usable(item)}
+                            onChange={() => (fromIso ? setIsoId(item.id) : setImageId(item.id))}
                           />
                           <span className="row spread">
                             <span className="choice-title">{item.name}</span>
-                            {item.status !== "Ready" && (
+                            {!usable(item) && (
                               <Badge tone={statusTone(item.status)} dot>
                                 {statusText(item.status)}
                               </Badge>
                             )}
                           </span>
                           <span className="choice-sub">
-                            {item.osType} ·{" "}
-                            {item.minRootDiskBytes
-                              ? fill(t.createMinMachineType, { size: formatBytes(item.minRootDiskBytes) })
-                              : t.createSizeUnknown}
+                            {fromIso
+                              ? `${t.imgFormatIso}${item.virtualSizeBytes ? ` · ${formatBytes(item.virtualSizeBytes)}` : ""}`
+                              : `${item.osType} · ${
+                                  item.minRootDiskBytes ? fill(t.createMinMachineType, { size: formatBytes(item.minRootDiskBytes) }) : t.createSizeUnknown
+                                }`}
                           </span>
                         </label>
                       ))}
@@ -216,7 +253,36 @@ export function VMCreate() {
                   </div>
                 ),
             )}
-            {allImages.some((item) => item.status === "Importing") && <p className="muted small">{t.createImageImporting}</p>}
+            {choices.some((item) => item.status === "Importing") && <p className="muted small">{t.createImageImporting}</p>}
+            {fromIso && (
+              <div className="form-grid">
+                <Field label={t.createOs}>
+                  {(id) => (
+                    <Select id={id} value={osType} onChange={(event) => setOsType(event.target.value as "linux" | "windows")}>
+                      <option value="linux">Linux</option>
+                      <option value="windows">Windows</option>
+                    </Select>
+                  )}
+                </Field>
+                {osType === "windows" && (
+                  <Field label={t.createDriverIso} error={driverIso ? undefined : t.createNoDriver}>
+                    {(id) => (
+                      <Select id={id} value={driverIso?.id ?? ""} onChange={(event) => setDriverIsoId(event.target.value)}>
+                        <option value="">{t.none}</option>
+                        {allIsos
+                          .filter((item) => item.id !== iso?.id && isoReady(item))
+                          .map((item) => (
+                            <option key={item.id} value={item.id}>
+                              {item.name}
+                            </option>
+                          ))}
+                      </Select>
+                    )}
+                  </Field>
+                )}
+              </div>
+            )}
+            {fromIso && osType === "windows" && <Alert tone="warning">{t.createWindowsKeyPrompt}</Alert>}
           </Card>
 
           <Card title={<Step n={3}>{t.createStepMachineType}</Step>} flush>
@@ -432,6 +498,7 @@ export function VMCreate() {
             )}
           </Card>
 
+          {!fromIso && (
           <Card title={<Step n={6}>{t.createStepAccess}</Step>}>
             <div className="form-grid">
               <Field label={t.createUsername} hint={t.createUsernameHint}>
@@ -463,6 +530,7 @@ export function VMCreate() {
               </Field>
             </div>
           </Card>
+          )}
         </div>
 
         <div className="create-summary">
@@ -471,7 +539,9 @@ export function VMCreate() {
               <DescriptionList
                 items={[
                   { label: t.name, value: name.trim() || t.createNotChosen },
-                  { label: t.vmImage, value: image?.name ?? t.createNotChosen },
+                  fromIso
+                    ? { label: t.createInstallIso, value: iso ? iso.name + (driverIso ? ` + ${driverIso.name}` : "") : t.createNotChosen }
+                    : { label: t.vmImage, value: image?.name ?? t.createNotChosen },
                   {
                     label: t.vmMachineType,
                     value: size

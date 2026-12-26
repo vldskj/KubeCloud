@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -14,6 +16,11 @@ import (
 // The fake store's snapshot image methods follow the Postgres store's rules.
 
 func (s *fakeCatalogStore) CreateSnapshotImage(_ context.Context, projectID string, input domain.CreateSnapshotImageInput) (domain.Image, error) {
+	if s.beforeSnapshotImage != nil {
+		if err := s.beforeSnapshotImage(); err != nil {
+			return domain.Image{}, err
+		}
+	}
 	for _, image := range s.images {
 		if image.ProjectID == projectID && image.Scope == "project" && strings.EqualFold(image.Name, input.Name) {
 			return domain.Image{}, storepkg.ErrImageNameTaken
@@ -43,6 +50,9 @@ func (s *fakeCatalogStore) ListImagesFillingFrom(_ context.Context, projectID, s
 }
 
 func (s *fakeCatalogStore) ImageFirmwareOfVM(_ context.Context, projectID, vmID string) (string, string, error) {
+	if s.vmFirmwareErr != nil {
+		return "", "", s.vmFirmwareErr
+	}
 	return s.vmImageOS, s.vmImageFirmware, nil
 }
 
@@ -149,4 +159,47 @@ func TestDeleteSnapshotRefusedWhileAnImageFillsFromIt(t *testing.T) {
 		t.Fatalf("after filled: %d %v", code, body)
 	}
 	_ = kubevirt.SnapshotReady
+}
+
+// The client gives up while the image is recorded: the snapshot taken for it is still deleted, with a context the
+// request's end does not cancel.
+func TestFreshSnapshotRolledBackAfterTheClientLeaves(t *testing.T) {
+	e := newSnapEnv()
+	e.stoppedVM()
+	ctx, cancel := context.WithCancel(context.Background())
+	e.store.beforeSnapshotImage = func() error {
+		cancel()
+		return errors.New("database went away")
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/projects/platform/images",
+		strings.NewReader(`{"name":"web-base","source":"vm","vmId":"`+testVM+`"}`)).WithContext(ctx)
+	rec := httptest.NewRecorder()
+	e.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("code %d %s", rec.Code, rec.Body)
+	}
+	if len(e.prov.snaps.deleted) != 1 || e.prov.snaps.deleteCtxErrs[0] != nil {
+		t.Fatalf("snapshot rollback: deleted %v, context %v", e.prov.snaps.deleted, e.prov.snaps.deleteCtxErrs)
+	}
+}
+
+// Only a VM that is gone makes a BIOS image by default; a database that cannot say must not turn a UEFI disk into
+// an image that boots with BIOS.
+func TestImageFirmwareReadFailureIsAnError(t *testing.T) {
+	e := newSnapEnv()
+	e.stoppedVM()
+	e.store.vmFirmwareErr = errors.New("connection reset")
+	if code, body := e.makeImage(t, `{"name":"web-base","source":"vm","vmId":"`+testVM+`"}`); code != http.StatusInternalServerError {
+		t.Fatalf("firmware unknown: %d %v", code, body)
+	}
+	if len(e.store.images) != 0 || len(e.prov.snaps.deleted) != 1 {
+		t.Fatalf("images %d, snapshots deleted %v", len(e.store.images), e.prov.snaps.deleted)
+	}
+
+	e = newSnapEnv()
+	e.stoppedVM()
+	e.store.vmFirmwareErr = storepkg.ErrNotFound
+	if code, body := e.makeImage(t, `{"name":"web-base","source":"vm","vmId":"`+testVM+`"}`); code != http.StatusCreated {
+		t.Fatalf("vm gone: %d %v", code, body)
+	}
 }

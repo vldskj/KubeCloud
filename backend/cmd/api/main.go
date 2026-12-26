@@ -34,10 +34,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
-	prober := imageprobe.New()
+	imageAllowedCIDRs, err := cfg.ImageAllowedPrefixes()
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
+	prober := imageprobe.New(reservedCIDRs, imageAllowedCIDRs)
 	go backfillImageSizes(db, prober)
 	handler := httpapi.NewRouterWithDependencies(httpapi.Dependencies{Version: cfg.Version, Store: db, ReservedCIDRs: reservedCIDRs, ImageProber: prober})
-	accountOptions := httpapi.AccountOptions{SecureCookie: cfg.CookieSecure}
+	accountOptions := httpapi.AccountOptions{SecureCookie: cfg.CookieSecure, Audit: db}
 	if cfg.KubeVirtEnabled {
 		applier, err := kubevirt.NewDynamicApplier(cfg.KubeconfigPath)
 		if err != nil {
@@ -55,8 +59,17 @@ func main() {
 		if err != nil {
 			log.Fatalf("kubevirt boot log reader setup failed: %v", err)
 		}
+		uploader, err := kubevirt.NewDynamicUploader(cfg.KubeVirtNamespace, cfg.KubeconfigPath, cfg.CDIUploadProxyURL)
+		if err != nil {
+			log.Fatalf("image uploader setup failed: %v", err)
+		}
+		uploadMaxBytes, err := cfg.ImageUploadMaxBytes()
+		if err != nil {
+			log.Fatalf("config: %v", err)
+		}
+		uploads := httpapi.NewUploadTable()
 		imageCache := kubevirt.NewImageCache(cfg.KubeVirtNamespace, cfg.KubeVirtStorageClassName, cfg.KubeVirtDiskAccessMode, applier, statusReader, db,
-			httpapi.NewImageSnapshotSource(db, statusReader))
+			httpapi.NewImageSnapshotSource(db, statusReader)).WithUploads(uploads, time.Now())
 		go imageCache.Run(context.Background(), 15*time.Second)
 		provisioner := kubevirt.NewProvisioner(cfg.KubeVirtNamespace, cfg.KubeVirtStorageClassName, applier)
 		vmDNSServers, err := cfg.VMDNSServerList()
@@ -71,21 +84,26 @@ func main() {
 		provisioner.SetDiskAccessMode(diskAccessMode)
 		provisioner.SetSnapshotClass(cfg.SnapshotClass)
 		deps := httpapi.Dependencies{
-			Version:         cfg.Version,
-			Store:           db,
-			Provisioner:     provisioner,
-			StatusReader:    statusReader,
-			ConsoleStreamer: consoleStreamer,
-			ReservedCIDRs:   reservedCIDRs,
-			ImageProber:     prober,
-			BootLogReader:   bootLogReader,
-			ImageCache:      imageCache,
+			Version:             cfg.Version,
+			Store:               db,
+			Provisioner:         provisioner,
+			StatusReader:        statusReader,
+			ConsoleStreamer:     consoleStreamer,
+			ReservedCIDRs:       reservedCIDRs,
+			ImageProber:         prober,
+			BootLogReader:       bootLogReader,
+			ImageCache:          imageCache,
+			ImageUploader:       uploader,
+			ImageUploads:        uploads,
+			ImageUploadMaxBytes: uploadMaxBytes,
 			// The status reader also works out volumes' status.
 			VolumeStateReader: statusReader,
 			// And snapshots'; /api/v1/health reports whether the cluster serves them.
 			SnapshotStateReader: statusReader,
 		}
-		accountOptions.ProjectLeftovers = statusReader.ProjectLeftovers
+		accountOptions.ProjectLeftovers = func(ctx context.Context, projectID string) ([]string, error) {
+			return statusReader.ProjectLeftovers(ctx, cfg.KubernetesNamespace, projectID)
+		}
 		if cfg.NetworkProvisioningEnabled {
 			if err := cfg.CheckEgressMode(); err != nil {
 				log.Fatalf("config: %v", err)
@@ -148,6 +166,18 @@ func main() {
 				log.Fatalf("container setup failed: %v", err)
 			}
 			deps.Containers = containers
+			// Links to control planes use the images of load balancers and DNS servers, which are set above.
+			versions, maxClusters, err := cfg.Kubernetes()
+			if err != nil {
+				log.Fatalf("config: %v", err)
+			}
+			controlPlanes, err := kubevirt.NewControlPlanes(cfg.KubernetesNamespace, cfg.KubeconfigPath)
+			if err != nil {
+				log.Fatalf("kubernetes setup failed: %v", err)
+			}
+			deps.Kubernetes = &httpapi.Kubernetes{Store: db, ControlPlanes: controlPlanes, Tenants: controlPlanes, Links: networkProvisioner,
+				Workers: kubevirt.NewKubernetesWorkers(provisioner, statusReader, cfg.KubernetesWorkerImage), Versions: versions, MaxClusters: maxClusters}
+			log.Printf("kubernetes clusters: versions=%v", versions)
 			go deleteLeftoverFloatingIPs(networkProvisioner, db, time.Minute)
 			log.Printf("floating ips: range=%q", cfg.FloatingIPRange)
 		} else {
@@ -157,14 +187,24 @@ func main() {
 		var loadBalancers *httpapi.LoadBalancerSync
 		var dns *httpapi.VPCDNSSync
 		var containers *httpapi.ContainerSync
-		handler, loadBalancers, dns, containers = httpapi.NewRouterWithSyncs(deps)
+		var kubernetes *httpapi.KubernetesSync
+		handler, loadBalancers, dns, containers, kubernetes = httpapi.NewRouterWithSyncs(deps)
 		if cfg.NetworkProvisioningEnabled {
 			go containers.Run(context.Background(), 10*time.Second)
+			go kubernetes.Run(context.Background(), 5*time.Second)
 			go loadBalancers.Run(context.Background(), 15*time.Second)
 			go dns.Run(context.Background(), 5*time.Second)
 		}
 		log.Printf("kubevirt provisioning enabled: namespace=%s storageClass=%s", cfg.KubeVirtNamespace, cfg.KubeVirtStorageClassName)
 	}
+
+	go func() {
+		for ; ; time.Sleep(24 * time.Hour) {
+			if err := db.DeleteOldAudit(context.Background(), time.Now().AddDate(-1, 0, 0)); err != nil {
+				log.Printf("delete old audit log: %v", err)
+			}
+		}
+	}()
 
 	server := &http.Server{
 		Addr:    cfg.Addr,

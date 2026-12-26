@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vldskj/fjord-cloud/backend/internal/domain"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -76,6 +77,8 @@ type fakeImageCacheStore struct {
 	states   map[string]domain.ImageCacheState
 	deleted  map[string]bool // images deleted while the reconciler worked
 	progress map[string]*int
+	// failedUploads holds FailImageUpload's message by image.
+	failedUploads map[string]string
 }
 
 func (s *fakeImageCacheStore) SetImageProgress(_ context.Context, id string, progress *int) error {
@@ -382,5 +385,147 @@ func TestOrphanSweepLeavesCDITemporaryCloneVolumes(t *testing.T) {
 	_, applier := reconcileSnapshotImages(t, fakeSnapshotSource{"snap-1": {exists: true, ready: true}}, []domain.Image{image}, dv, tmp, tmpSource)
 	if len(applier.deletedResources) != 0 {
 		t.Fatalf("deleted %v", applier.deletedResources)
+	}
+}
+
+func (s *fakeImageCacheStore) FailImageUpload(_ context.Context, id, message string) (bool, error) {
+	if s.failedUploads == nil {
+		s.failedUploads = map[string]string{}
+	}
+	s.failedUploads[id] = message
+	return true, nil
+}
+
+type fakeUploads map[string]bool
+
+func (f fakeUploads) Active(id string) bool { return f[id] }
+
+func uploadImage(id, status, cacheStatus string, created time.Time) domain.Image {
+	size := int64(60 << 20)
+	return domain.Image{ID: id, ProjectID: "platform", Status: status, CacheStatus: cacheStatus, CacheVolume: domain.ImageCacheVolumeName(id),
+		SourceKind: domain.ImageSourceUpload, SourceName: id + ".iso", VirtualSizeBytes: &size, CreatedAt: created}
+}
+
+func reconcileUploadImages(t *testing.T, uploads fakeUploads, started time.Time, images []domain.Image, objects ...runtime.Object) (*fakeImageCacheStore, *recordingApplier) {
+	t.Helper()
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			{Version: "v1", Resource: "events"}:                                     "EventList",
+			{Group: "cdi.kubevirt.io", Version: "v1beta1", Resource: "datavolumes"}: "DataVolumeList",
+			{Version: "v1", Resource: "persistentvolumeclaims"}:                     "PersistentVolumeClaimList",
+		}, objects...)
+	store := &fakeImageCacheStore{images: images}
+	applier := &recordingApplier{}
+	cache := NewImageCache("fjord-vms", "kv", "ReadWriteMany", applier, NewStatusReader("fjord-vms", "kv", client), store, fakeSnapshotSource{}).
+		WithUploads(uploads, started)
+	if err := cache.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	return store, applier
+}
+
+func TestUploadImageCacheIsAnUploadDataVolume(t *testing.T) {
+	dv := BuildImageCacheDataVolume("fjord-vms", "kvirt", "ReadWriteMany", uploadImage("platform-alpine", "Uploading", domain.ImageCachePending, time.Unix(100, 0)))
+	source := dv["spec"].(map[string]any)["source"].(map[string]any)
+	if upload, ok := source["upload"].(map[string]any); !ok || len(upload) != 0 || len(source) != 1 {
+		t.Fatalf("source %#v", source)
+	}
+	if got := dv["metadata"].(map[string]any)["annotations"].(map[string]any)["fjord-cloud.io/source-url"]; got != "upload:platform-alpine:100000000000" {
+		t.Fatalf("source annotation %v", got)
+	}
+}
+
+func TestUploadingImageGetsItsUploadDataVolume(t *testing.T) {
+	now := time.Now()
+	store, applier := reconcileUploadImages(t, fakeUploads{}, now.Add(-time.Hour), []domain.Image{uploadImage("platform-new", "Uploading", domain.ImageCachePending, now)})
+	if len(applier.resources) != 1 || store.states["platform-new"].CacheStatus != domain.ImageCacheImporting || store.states["platform-new"].Status != "Uploading" {
+		t.Fatalf("applied %d, state %+v", len(applier.resources), store.states["platform-new"])
+	}
+}
+
+func TestUploadingImageKeepsItsUploadProgress(t *testing.T) {
+	now := time.Now()
+	image := uploadImage("platform-up", "Uploading", domain.ImageCacheImporting, now)
+	pct := 63
+	image.Progress = &pct
+	dv := cacheObject("cdi.kubevirt.io/v1beta1", "DataVolume", image.CacheVolume, "uid-up", imageSourceKey(image), map[string]any{"phase": "UploadReady", "progress": "N/A"})
+	store, applier := reconcileUploadImages(t, fakeUploads{"platform-up": true}, now.Add(-time.Hour), []domain.Image{image}, dv)
+	if _, set := store.progress["platform-up"]; set || len(store.states) != 0 || len(applier.deletedResources) != 0 || len(store.failedUploads) != 0 {
+		t.Fatalf("progress %v, states %v, deleted %v, failed %v", store.progress, store.states, applier.deletedResources, store.failedUploads)
+	}
+}
+
+func TestIdleUploadFails(t *testing.T) {
+	started := time.Now().Add(-time.Hour)
+	images := []domain.Image{
+		uploadImage("platform-before-restart", "Uploading", domain.ImageCacheImporting, started.Add(-time.Minute)),
+		uploadImage("platform-never-sent", "Uploading", domain.ImageCacheImporting, time.Now().Add(-11*time.Minute)),
+		uploadImage("platform-just-registered", "Uploading", domain.ImageCacheImporting, time.Now().Add(-time.Minute)),
+	}
+	store, applier := reconcileUploadImages(t, fakeUploads{}, started, images)
+	for _, id := range []string{"platform-before-restart", "platform-never-sent"} {
+		if store.failedUploads[id] != "업로드가 끊겼습니다" {
+			t.Fatalf("%s: failed %v", id, store.failedUploads)
+		}
+	}
+	if _, failed := store.failedUploads["platform-just-registered"]; failed {
+		t.Fatal("an upload registered a minute ago may still start")
+	}
+	deleted := map[string]bool{}
+	for _, r := range applier.deletedResources {
+		deleted[r["metadata"].(map[string]any)["name"].(string)] = true
+	}
+	if !deleted["image-platform-before-restart"] || !deleted["image-platform-never-sent"] || deleted["image-platform-just-registered"] {
+		t.Fatalf("deleted %v", deleted)
+	}
+}
+
+func TestLostUploadImageCacheFails(t *testing.T) {
+	store, _ := reconcileUploadImages(t, fakeUploads{}, time.Now(), []domain.Image{uploadImage("platform-lost", "Ready", domain.ImageCacheReady, time.Now())})
+	if got := store.states["platform-lost"]; got.Status != "Failed" || got.StatusMessage != "이미지 데이터가 사라졌습니다" {
+		t.Fatalf("state %+v", got)
+	}
+}
+
+// finishedUploadStore is a store where the upload finished after the reconciler listed the image.
+type finishedUploadStore struct{ *fakeImageCacheStore }
+
+func (finishedUploadStore) FailImageUpload(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+
+func TestAbandonmentLeavesAnUploadThatFinishedMeanwhile(t *testing.T) {
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			{Version: "v1", Resource: "events"}:                                     "EventList",
+			{Group: "cdi.kubevirt.io", Version: "v1beta1", Resource: "datavolumes"}: "DataVolumeList",
+			{Version: "v1", Resource: "persistentvolumeclaims"}:                     "PersistentVolumeClaimList",
+		})
+	store := &fakeImageCacheStore{images: []domain.Image{uploadImage("platform-done", "Uploading", domain.ImageCacheImporting, time.Now().Add(-time.Hour))}}
+	applier := &recordingApplier{}
+	cache := NewImageCache("fjord-vms", "kv", "ReadWriteMany", applier, NewStatusReader("fjord-vms", "kv", client), finishedUploadStore{store}, fakeSnapshotSource{}).
+		WithUploads(fakeUploads{}, time.Now())
+	if err := cache.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	for _, r := range applier.deletedResources {
+		if r["metadata"].(map[string]any)["name"] == "image-platform-done" {
+			t.Fatal("deleted the volume of a finished upload")
+		}
+	}
+}
+
+func TestUploadCacheKeyIsTheRegistrations(t *testing.T) {
+	first := uploadImage("platform-alpine", "Uploading", domain.ImageCachePending, time.Unix(100, 0))
+	again := uploadImage("platform-alpine", "Uploading", domain.ImageCachePending, time.Unix(200, 0))
+	if imageSourceKey(first) == imageSourceKey(again) {
+		t.Fatal("an image registered again under the same name takes the old file's cache")
+	}
+}
+
+func TestUploaderWaitsForTheVolumeToBeMade(t *testing.T) {
+	// The reconciler makes the volume on its next pass, and CDI then starts an upload pod.
+	if u := NewUploader("fjord-vms", nil, "https://proxy"); u.readyTimeout < 5*time.Minute {
+		t.Fatalf("waits %v", u.readyTimeout)
 	}
 }

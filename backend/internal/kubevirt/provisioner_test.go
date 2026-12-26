@@ -45,6 +45,9 @@ func (a *recordingApplier) called(verb string, resource map[string]any) {
 func (a *recordingApplier) Apply(_ context.Context, resource map[string]any) error {
 	a.called("apply", resource)
 	a.resources = append(a.resources, resource)
+	if resource["kind"] == "VirtualMachine" {
+		resource["metadata"].(map[string]any)["uid"] = "vm-uid" // as the cluster does
+	}
 	return nil
 }
 
@@ -298,5 +301,28 @@ func TestProvisionerRestartsVirtualMachine(t *testing.T) {
 	}
 	if len(applier.restarted) != 1 || applier.restarted[0] != "platform-web-01" {
 		t.Fatalf("expected a restart of platform-web-01, got %#v", applier.restarted)
+	}
+}
+
+// The Secret comes after the VM that owns it, so the cluster deletes it with the VM. The VM's pod waits for it.
+func TestProvisionerGivesTheFirstBootSecretToItsVM(t *testing.T) {
+	applier := &recordingApplier{}
+	err := NewProvisioner("fjord-vms", "s", applier).CreateVirtualMachine(context.Background(), domain.VirtualMachineProvisioningPlan{
+		VirtualMachine: domain.VirtualMachine{ID: "platform-web-01"},
+		CloudInit:      &domain.CloudInitConfig{Username: "dev", Password: "pw"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(applier.resources) != 3 || applier.resources[2]["kind"] != "Secret" {
+		t.Fatalf("expected DataVolume, VirtualMachine and Secret, got %v", applier.calls)
+	}
+	owners, _ := applier.resources[2]["metadata"].(map[string]any)["ownerReferences"].([]any)
+	if len(owners) != 1 {
+		t.Fatalf("owners: %v", owners)
+	}
+	owner := owners[0].(map[string]any)
+	if owner["kind"] != "VirtualMachine" || owner["apiVersion"] != "kubevirt.io/v1" || owner["name"] != "platform-web-01" || owner["uid"] != "vm-uid" {
+		t.Errorf("owner: %v", owner)
 	}
 }

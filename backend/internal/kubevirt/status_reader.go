@@ -104,7 +104,63 @@ func (r *StatusReader) GetVirtualMachineDetail(ctx context.Context, vm domain.Vi
 	if err != nil {
 		return domain.VirtualMachineDetail{VirtualMachine: vm, RuntimeStatus: vm.Status}, err
 	}
-	return runtimeDetail(vm, kubeVM, vmi, dv, pvc, events, importEvents), nil
+	detail := runtimeDetail(vm, kubeVM, vmi, dv, pvc, events, importEvents)
+	for _, name := range cdromNames(vm) {
+		cdrom, err := r.get(ctx, schema.GroupVersionResource{Group: "cdi.kubevirt.io", Version: "v1beta1", Resource: "datavolumes"}, name)
+		if apierrors.IsNotFound(err) || (err == nil && dataVolumeDone(cdrom)) {
+			continue
+		}
+		if err != nil {
+			return detail, err
+		}
+		cdromEvents, err := r.listImportEvents(ctx, name, cdrom, nil)
+		if err != nil {
+			return detail, err
+		}
+		applyCDROMState(&detail, cdrom, cdromEvents)
+	}
+	return detail, nil
+}
+
+// cdromNames names the DataVolumes in the VM's CD-ROMs that are still attached.
+func cdromNames(vm domain.VirtualMachine) []string {
+	var names []string
+	if vm.InstallISOAttached {
+		names = append(names, CDROMName(vm.ID, 0))
+	}
+	if vm.DriverISOImageID != "" {
+		names = append(names, CDROMName(vm.ID, 1))
+	}
+	return names
+}
+
+func dataVolumeDone(dv *unstructured.Unstructured) bool {
+	return statusField(dv, "phase") == "Succeeded"
+}
+
+// applyCDROMState says why a VM waits for a CD-ROM that is still being copied from its ISO: the copy's latest
+// warning, or its error when the copy is not going to succeed.
+func applyCDROMState(detail *domain.VirtualMachineDetail, cdrom *unstructured.Unstructured, events []*unstructured.Unstructured) {
+	if cdrom == nil || dataVolumeDone(cdrom) {
+		return
+	}
+	if failure := importFailure(events); failure != "" {
+		detail.RuntimeStatus, detail.FailureReason, detail.FailureMessage = "Failed", "CDROMFailed", failure
+		return
+	}
+	if detail.RuntimeStatus == "Failed" || detail.RuntimeStatus == "Running" {
+		return
+	}
+	detail.RuntimeStatus = "Importing"
+	if detail.FailureReason != "" {
+		return
+	}
+	var latest string
+	for _, event := range events {
+		if timestamp := stringField(event, "lastTimestamp"); detail.FailureMessage == "" || timestamp >= latest {
+			detail.FailureReason, detail.FailureMessage, latest = "CDROMNotReady", stringField(event, "message"), timestamp
+		}
+	}
 }
 
 func (r *StatusReader) get(ctx context.Context, gvr schema.GroupVersionResource, name string) (*unstructured.Unstructured, error) {

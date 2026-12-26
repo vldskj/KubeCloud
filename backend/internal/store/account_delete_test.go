@@ -103,7 +103,7 @@ func TestDeleteProject(t *testing.T) {
 	for _, c := range contents {
 		exec(t, db, c.insert)
 		left, err := db.DeleteProject(ctx, "web", inNoCluster)
-		counts := []int{left.VMs, left.Containers, left.Volumes, left.Snapshots, left.Images, left.Networks, left.LoadBalancers, left.FloatingIPs}
+		counts := []int{left.VMs, left.Containers, left.Volumes, left.Snapshots, left.Images, left.Networks, left.LoadBalancers, left.FloatingIPs, left.KubernetesClusters}
 		slices.Sort(counts)
 		if !errors.Is(err, ErrProjectInUse) || counts[len(counts)-1] != 1 || counts[len(counts)-2] != 0 {
 			t.Errorf("with one of %s: %+v %v", c.table, left, err)
@@ -117,10 +117,12 @@ func TestDeleteProject(t *testing.T) {
 	exec(t, db, subnetOfWeb)
 	exec(t, db, containerOfWeb)
 	exec(t, db, `INSERT INTO load_balancers (id, project_id, network_id, subnet_id, name, private_ip) VALUES ('web-lb', 'web', 'web-n', 'web-n-a', 'lb', '10.0.0.9')`)
-	if left, err := db.DeleteProject(ctx, "web", inNoCluster); !errors.Is(err, ErrProjectInUse) || left != (domain.ProjectContents{Containers: 1, Networks: 1, LoadBalancers: 1}) {
+	exec(t, db, kubernetesOfWeb)
+	if left, err := db.DeleteProject(ctx, "web", inNoCluster); !errors.Is(err, ErrProjectInUse) || left != (domain.ProjectContents{Containers: 1, Networks: 1, LoadBalancers: 1, KubernetesClusters: 1}) {
 		t.Errorf("%+v %v", left, err)
 	}
-	for _, table := range []string{"load_balancers", "containers", "subnets", "networks"} {
+	exec(t, db, `DELETE FROM kubernetes_workers WHERE cluster_id = 'k8s-web'`)
+	for _, table := range []string{"kubernetes_clusters", "load_balancers", "containers", "subnets", "networks"} {
 		exec(t, db, `DELETE FROM `+table+` WHERE project_id = 'web'`)
 	}
 	inUse := errors.New("the cluster still has a disk")
@@ -151,7 +153,7 @@ WHERE contype = 'f' AND confrelid = 'projects'::regclass ORDER BY 1`)
 		t.Fatal(err)
 	}
 	got, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	want := []string{"containers", "floating_ips", "images", "load_balancers", "networks", "project_members", "security_groups", "snapshots", "subnets", "virtual_machines", "volumes"}
+	want := []string{"containers", "floating_ips", "images", "kubernetes_clusters", "load_balancers", "networks", "project_members", "security_groups", "snapshots", "subnets", "virtual_machines", "volumes"}
 	if err != nil || !slices.Equal(got, want) {
 		t.Errorf("tables of a project are %v, %v; count new ones in DeleteProject and then add them here", got, err)
 	}
@@ -214,8 +216,9 @@ func TestProjectUsage(t *testing.T) {
 	}
 	exec(t, db, subnetOfWeb)
 	exec(t, db, containerOfWeb)
+	exec(t, db, kubernetesOfWeb)
 	p, err := db.GetProjectSummary(ctx, "web")
-	if err != nil || p.CPUMillis != 2250 || p.MemoryBytes != 130 || p.DiskBytes != 6000 || p.SnapshotCount != 1 || p.FloatingIPCount != 1 || p.VMCount != 1 || p.ContainerCount != 1 {
+	if err != nil || p.CPUMillis != 6250 || p.MemoryBytes != 144 || p.DiskBytes != 6022 || p.SnapshotCount != 1 || p.FloatingIPCount != 1 || p.VMCount != 1 || p.ContainerCount != 1 || p.KubernetesClusterCount != 1 {
 		t.Errorf("%+v %v", p, err)
 	}
 	if left, err := db.DeleteProject(ctx, "web", inNoCluster); !errors.Is(err, ErrProjectInUse) || left.Containers != 1 {
@@ -233,6 +236,11 @@ VALUES ('web-n-a', 'web-n', 'web', 'a', '10.0.0.0/24', '10.0.0.1', 'private', 'a
 
 const containerOfWeb = `INSERT INTO containers (id, project_id, subnet_id, name, image, cpu_millis, memory_bytes, private_ip, restart_policy, command, env)
 VALUES ('web-c', 'web', 'web-n-a', 'c', 'x', 250, 30, '10.0.0.5', 'always', '{}', '{}')`
+
+// Two workers of 2 vCPU, 7 bytes of memory and 11 of disk each.
+const kubernetesOfWeb = `INSERT INTO kubernetes_clusters (id, project_id, subnet_id, name, version, private_ip, machine_type_id, cpu, memory_bytes, root_disk_bytes, worker_count)
+VALUES ('k8s-web', 'web', 'web-n-a', 'k', 'v1', '10.0.0.7', 'small', 2, 7, 11, 2);
+INSERT INTO kubernetes_workers (id, cluster_id, version) VALUES ('k8s-web-1', 'k8s-web', 'v1'), ('k8s-web-2', 'k8s-web', 'v1')`
 
 // The version before this one does not know deleted users: it could reset the password of one and enable them.
 func TestDeletedUserAfterARollback(t *testing.T) {

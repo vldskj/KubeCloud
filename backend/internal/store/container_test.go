@@ -209,6 +209,12 @@ func TestContainerAsTarget(t *testing.T) {
 	if _, err := db.CreateLoadBalancer(ctx, "platform", subnet.ID, "taken", "10.64.1.250", []domain.LoadBalancerListenerInput{listener(80, 80)}); !errors.Is(err, ErrLoadBalancerIPTaken) {
 		t.Errorf("a load balancer took a container's address: %v", err)
 	}
+	if _, err := db.pool.Exec(ctx, `
+INSERT INTO kubernetes_clusters (id, project_id, subnet_id, name, version, private_ip, machine_type_id, cpu, memory_bytes, root_disk_bytes, worker_count)
+VALUES ($1, 'platform', $2, $1, 'v1.36.0', '10.64.1.249', 'small', 2, 1, 1, 0)`, "k8s-"+network.ID, subnet.ID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.DeleteKubernetesCluster(ctx, "k8s-"+network.ID) })
 	both := domain.LoadBalancerListenerInput{Port: 80, TargetPort: 8080, VMIDs: []string{vm}, ContainerIDs: []string{c.ID, c.ID}}
 	lb, err := db.CreateLoadBalancer(ctx, "platform", subnet.ID, "lb", "10.64.1.251", []domain.LoadBalancerListenerInput{both, {Port: 81, TargetPort: 80, ContainerIDs: []string{c.ID}}})
 	if err != nil {
@@ -224,7 +230,7 @@ func TestContainerAsTarget(t *testing.T) {
 		t.Fatalf("targets %+v", targets)
 	}
 	slices.Sort(targets[0].ReservedIPs)
-	if !slices.Equal(targets[0].ReservedIPs, []string{"10.64.1.250", "10.64.1.251"}) {
+	if !slices.Equal(targets[0].ReservedIPs, []string{"10.64.1.249", "10.64.1.250", "10.64.1.251"}) {
 		t.Errorf("a vm may have %v", targets[0].ReservedIPs)
 	}
 	if lbs, err := db.ListLoadBalancersOfContainer(ctx, "platform", c.ID); err != nil || len(lbs) != 1 || lbs[0].ID != lb.ID {

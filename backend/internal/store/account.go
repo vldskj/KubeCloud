@@ -327,13 +327,17 @@ SELECT p.id, p.name, p.description, p.created_at,
   (SELECT count(*) FROM virtual_machines v WHERE v.project_id = p.id),
   (SELECT count(*) FROM containers c WHERE c.project_id = p.id),
   (SELECT COALESCE(sum(v.cpu), 0) * 1000 FROM virtual_machines v WHERE v.project_id = p.id)
-    + (SELECT COALESCE(sum(c.cpu_millis), 0) FROM containers c WHERE c.project_id = p.id)::bigint,
+    + (SELECT COALESCE(sum(c.cpu_millis), 0) FROM containers c WHERE c.project_id = p.id)
+    + (SELECT COALESCE(sum(k.cpu), 0) * 1000 FROM kubernetes_workers w JOIN kubernetes_clusters k ON k.id = w.cluster_id WHERE k.project_id = p.id)::bigint,
   ((SELECT COALESCE(sum(v.memory_bytes), 0) FROM virtual_machines v WHERE v.project_id = p.id)
-    + (SELECT COALESCE(sum(c.memory_bytes), 0) FROM containers c WHERE c.project_id = p.id))::bigint,
+    + (SELECT COALESCE(sum(c.memory_bytes), 0) FROM containers c WHERE c.project_id = p.id)
+    + (SELECT COALESCE(sum(k.memory_bytes), 0) FROM kubernetes_workers w JOIN kubernetes_clusters k ON k.id = w.cluster_id WHERE k.project_id = p.id))::bigint,
   ((SELECT COALESCE(sum(v.root_disk_bytes), 0) FROM virtual_machines v WHERE v.project_id = p.id)
-    + (SELECT COALESCE(sum(d.size_bytes), 0) FROM volumes d WHERE d.project_id = p.id))::bigint,
+    + (SELECT COALESCE(sum(d.size_bytes), 0) FROM volumes d WHERE d.project_id = p.id)
+    + (SELECT COALESCE(sum(k.root_disk_bytes), 0) FROM kubernetes_workers w JOIN kubernetes_clusters k ON k.id = w.cluster_id WHERE k.project_id = p.id))::bigint,
   (SELECT count(*) FROM snapshots s WHERE s.project_id = p.id),
-  (SELECT count(*) FROM floating_ips f WHERE f.project_id = p.id)
+  (SELECT count(*) FROM floating_ips f WHERE f.project_id = p.id),
+  (SELECT count(*) FROM kubernetes_clusters k WHERE k.project_id = p.id)
 FROM projects p WHERE $1 = '' OR p.id = $1
 ORDER BY p.name, p.id`, id)
 	if err != nil {
@@ -342,7 +346,7 @@ ORDER BY p.name, p.id`, id)
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (domain.ProjectSummary, error) {
 		var s domain.ProjectSummary
 		err := row.Scan(&s.ID, &s.Name, &s.Description, &s.CreatedAt, &s.MemberCount, &s.VMCount, &s.ContainerCount,
-			&s.CPUMillis, &s.MemoryBytes, &s.DiskBytes, &s.SnapshotCount, &s.FloatingIPCount)
+			&s.CPUMillis, &s.MemoryBytes, &s.DiskBytes, &s.SnapshotCount, &s.FloatingIPCount, &s.KubernetesClusterCount)
 		return s, err
 	})
 }
@@ -410,8 +414,9 @@ SELECT (SELECT count(*) FROM virtual_machines WHERE project_id = $1),
   (SELECT count(*) FROM images WHERE project_id = $1),
   (SELECT count(*) FROM networks WHERE project_id = $1),
   (SELECT count(*) FROM load_balancers WHERE project_id = $1),
-  (SELECT count(*) FROM floating_ips WHERE project_id = $1)`, id).
-			Scan(&c.VMs, &c.Containers, &c.Volumes, &c.Snapshots, &c.Images, &c.Networks, &c.LoadBalancers, &c.FloatingIPs); err != nil {
+  (SELECT count(*) FROM floating_ips WHERE project_id = $1),
+  (SELECT count(*) FROM kubernetes_clusters WHERE project_id = $1)`, id).
+			Scan(&c.VMs, &c.Containers, &c.Volumes, &c.Snapshots, &c.Images, &c.Networks, &c.LoadBalancers, &c.FloatingIPs, &c.KubernetesClusters); err != nil {
 			return err
 		}
 		if c != (domain.ProjectContents{}) {

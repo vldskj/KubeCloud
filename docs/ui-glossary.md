@@ -39,6 +39,8 @@
 | 이미지를 어디서 가져왔는지(URL, 파일, 스냅샷) | 원본 | Source | 소스, 출처 |
 | 이미지가 디스크인지 설치용 ISO인지 | 형식 (디스크, 설치 ISO) | Format (Disk, Install ISO) | 타입, 포맷 |
 | 이미지가 클러스터에 들어와 가상 머신을 만들 수 있는지 | 클러스터 준비 | In cluster | 캐시 상태 |
+| 브라우저에서 이미지 파일을 올려 이미지로 등록함 | 파일 업로드 | File upload | 파일 등록, 임포트 |
+| 파일을 올리는 동안의 이미지 상태 | 업로드 중 | Uploading | 전송 중 |
 | 격리된 사설 네트워크 | VPC | VPC | 가상 네트워크 |
 | VPC 안의 주소 범위 | 서브넷 | Subnet | |
 | NAT 로 외부에 나갈 수 있는 서브넷 | 퍼블릭 서브넷 | Public subnet | 공개 서브넷 |
@@ -68,6 +70,11 @@
 | 컨테이너 상태 | 만드는 중, 실행 중, 다시 시작하는 중, 종료됨, 중지하는 중, 중지됨, 오류, 삭제 중 | Creating, Running, Restarting, Exited, Stopping, Stopped, Error, Deleting | |
 | 시작·중지·다시 시작 | 시작, 중지, 다시 시작 | Start, Stop, Restart | 재시작, 재부팅 |
 | 시리얼 콘솔 접속 | 콘솔 연결 | Connect console | 콘솔 열기 |
+| 가상 머신의 그래픽 화면을 보고 조작함 | 화면 | Screen | VNC, 그래픽 콘솔 |
+| 화면에 Ctrl+Alt+Del을 보냄 | Ctrl+Alt+Del 보내기 | Send Ctrl+Alt+Del | - |
+| 설치 ISO로 빈 디스크에 운영체제를 설치함 | ISO에서 설치 | Install from ISO | ISO 부팅 |
+| Windows 설치에 쓰는 virtio 드라이버 ISO | 드라이버 ISO | Driver ISO | virtio-win(화면 라벨) |
+| 가상 머신의 CD-ROM에서 ISO를 꺼냄 | 빼기 | Eject | 분리, 떼기(볼륨에만 씀) |
 | 첫 부팅 때 만드는 로그인 계정 | 접속 계정 (cloud-init) | Login account (cloud-init) | 유저 데이터, 초기 설정 |
 | 시리얼 출력 기록 | 부팅 로그 | Boot log | 콘솔 로그 |
 | 관리자 전용 화면 묶음 | 관리자 모드 | Admin mode | 관리, 어드민 |

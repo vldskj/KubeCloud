@@ -10,5 +10,8 @@ const headers = { origin: new URL(devAPI).origin };
 
 export default defineConfig({
   plugins: [react()],
+  // noVNC 1.7.0 (the screen console) awaits at its top level (core/util/browser.js:152). Only that is let through;
+  // the rest of the app keeps Vite's default browser targets.
+  esbuild: { supported: { "top-level-await": true } },
   server: { proxy: { "/api": { target: devAPI, ws: true, changeOrigin: true, headers } } },
 });

@@ -28,7 +28,10 @@ data:
     trap 'rm -f "$file.part"' EXIT
     find /backup -name '*.part' -mmin +60 -exec rm -f {} +
     ls -1 /backup | grep "^$1-.*\.sql\.gz\$" | sort -r | tail -n +30 | sed 's|^|/backup/|' | xargs -r rm -f --
-    pg_dump --no-password > /tmp/dump.sql
+    # The audit log grows without end and an API start does not change what is in it. The daily backup has it.
+    without=
+    [ "$1" != before-start ] || without=--exclude-table-data=audit_logs
+    pg_dump --no-password $without > /tmp/dump.sql
     gzip -c /tmp/dump.sql > "$file.part"
     mv "$file.part" "$file"
     echo "wrote $file"
@@ -45,6 +48,9 @@ spec:
     spec:
       backoffLimit: 2
       template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: fjord-postgres-backup # lets it reach the database, see dev/network-policies.yaml
         spec:
           restartPolicy: Never
           containers:

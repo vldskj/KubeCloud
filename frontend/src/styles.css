@@ -550,6 +550,26 @@
   height: 100%;
 }
 
+/* noVNC draws a canvas in here and scales it to fit (scaleViewport). */
+.screen-host {
+  height: 600px;
+  background: var(--c-terminal-bg);
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  overflow: hidden;
+}
+
+.screen-notice {
+  padding: 4px 12px;
+  text-align: right;
+}
+
+.console-window .screen-host {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+  border-radius: 0;
+}
+
 .console-window {
   position: fixed;
   inset: 0;

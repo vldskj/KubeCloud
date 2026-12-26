@@ -8,15 +8,17 @@ import { projectPath, useProject } from "../app/Layout";
 import { BUSY_REFRESH_MS, isVMBusy, keys, LIST_REFRESH_MS, machineTypeMap, machineTypeName, useAllMachineTypes, useFloatingIPs, useFloatingIPsOn, useImages, useSecurityGroups, useSnapshotsOn, useVPCNetworking } from "../app/queries";
 import { fill, formatBytes, formatDateTime, formatRelative } from "../format";
 import { statusTone, useI18n } from "../i18n";
-import { Alert, Badge, Button, Card, DescriptionList, Empty, PageHeader, Spinner, Tabs, useConfirm } from "../ui";
+import { Alert, Badge, Button, Card, DescriptionList, Empty, PageHeader, Segmented, Spinner, Tabs, useConfirm } from "../ui";
 import { AttachToThisDialog, FloatingIPStatus, useDetachFloatingIP } from "./floatingIPParts";
 import { SecurityGroupsDialog } from "./securityGroupParts";
+import { ScreenConsole } from "./screenConsoleLazy";
 import { BootLog, SerialConsole } from "./VMConsole";
 import { SnapshotsTab } from "./vmSnapshotsTab";
 import { VolumesTab } from "./vmVolumesTab";
 import { MakeImageDialog } from "./makeImageDialog";
 
 const tabValues = ["overview", "network", "volumes", "snapshots", "console", "events"] as const;
+type ConsoleView = "screen" | "serial";
 type Tab = (typeof tabValues)[number];
 
 export function VMDetail() {
@@ -34,6 +36,8 @@ export function VMDetail() {
   const images = useImages(projectId);
   const snapshotsOn = useSnapshotsOn();
   const [makingImage, setMakingImage] = useState(false);
+  // Unset until the user picks: VMs installed from an ISO open on the screen, others on the serial console.
+  const [pickedConsoleView, setConsoleView] = useState<ConsoleView>();
   const detail = useQuery({
     queryKey: keys.vm(projectId, vmId),
     queryFn: () => api.vm(projectId, vmId),
@@ -82,6 +86,16 @@ export function VMDetail() {
   const reverting = status === "Reverting";
   const machineTypeLabel = machineTypeName(vm, machineTypeMap(machineTypes.data), t.vmCustomSize);
   const image = images.data?.find((item) => item.id === vm.imageId);
+  const fromIso = image?.format === "iso";
+  const imageLabel = fromIso ? fill(t.vmIsoInstall, { name: image.name }) : image?.name ?? vm.imageId;
+  const consoleView: ConsoleView = pickedConsoleView ?? (fromIso ? "screen" : "serial");
+  const nameOf = (id: string) => images.data?.find((item) => item.id === id)?.name ?? id;
+  const cdroms = [
+    ...(vm.installIsoAttached ? [{ index: 0 as const, name: nameOf(vm.imageId), sizeBytes: image?.virtualSizeBytes }] : []),
+    ...(vm.driverIsoImageId
+      ? [{ index: 1 as const, name: nameOf(vm.driverIsoImageId), sizeBytes: images.data?.find((item) => item.id === vm.driverIsoImageId)?.virtualSizeBytes }]
+      : []),
+  ];
   const setTab = (next: Tab) => navigate(projectPath(projectId, `vms/${vmId}${next === "overview" ? "" : `/${next}`}`), { replace: true });
 
   async function run(kind: "start" | "stop" | "restart" | "delete") {
@@ -177,7 +191,8 @@ export function VMDetail() {
       )}
       {(data.failureReason || data.failureMessage) && (
         <Alert tone="error" title={t.detailFailure}>
-          {data.failureReason && <strong className="mono">{data.failureReason}</strong>} {data.failureMessage}
+          {data.failureReason && <strong className="mono">{data.failureReason}</strong>}{" "}
+          {data.failureReason === "FailedBackendStorageCreate" ? t.detailNoVMStateStorage : data.failureMessage}
         </Alert>
       )}
       <Tabs
@@ -200,7 +215,7 @@ export function VMDetail() {
             <DescriptionList
               items={[
                 { label: t.status, value: statusText(status) },
-                { label: t.detailImage, value: image?.name ?? vm.imageId },
+                { label: t.detailImage, value: imageLabel },
                 {
                   label: t.detailMachineType,
                   value: fill(t.detailMachineTypeValue, { name: machineTypeLabel, cpu: vm.cpu, mem: formatBytes(vm.memoryBytes) }),
@@ -236,6 +251,9 @@ export function VMDetail() {
           vm={vm}
           rootSize={data.pvcCapacity || formatBytes(vm.rootDiskBytes)}
           imageName={image?.name ?? vm.imageId}
+          fromIso={fromIso}
+          cdroms={cdroms}
+          stopped={stopped}
           rootImport={data.dataVolumePhase && data.dataVolumePhase !== "Succeeded" ? [data.dataVolumePhase, data.dataVolumeStatus].filter(Boolean).join(" · ") : ""}
         />
       )}
@@ -244,15 +262,33 @@ export function VMDetail() {
 
       {tab === "console" && (
         <div className="stack">
-          <SerialConsole
-            projectId={projectId}
-            vmId={vmId}
-            running={running}
-            onShowBootLog={() => document.getElementById("boot-log")?.scrollIntoView({ behavior: "smooth" })}
-          />
-          <div id="boot-log">
-            <BootLog projectId={projectId} vmId={vmId} running={running} />
+          <div>
+            <Segmented<ConsoleView>
+              name="console-view"
+              label={t.detailTabConsole}
+              value={consoleView}
+              onChange={setConsoleView}
+              options={[
+                { value: "screen", label: t.consoleViewScreen },
+                { value: "serial", label: t.consoleViewSerial },
+              ]}
+            />
           </div>
+          {consoleView === "screen" ? (
+            <ScreenConsole projectId={projectId} vmId={vmId} running={running} />
+          ) : (
+            <>
+              <SerialConsole
+                projectId={projectId}
+                vmId={vmId}
+                running={running}
+                onShowBootLog={() => document.getElementById("boot-log")?.scrollIntoView({ behavior: "smooth" })}
+              />
+              <div id="boot-log">
+                <BootLog projectId={projectId} vmId={vmId} running={running} />
+              </div>
+            </>
+          )}
         </div>
       )}
 

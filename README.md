@@ -103,6 +103,9 @@ FJORD_OVN_EXTERNAL_NETWORK=ovn-vpc-external-network
 # Ranges a VPC CIDR must not overlap. The default covers the Cilium pod, service and kube-ovn
 # internal ranges; add the node network when NAT egress uses it.
 FJORD_RESERVED_CIDRS=10.244.0.0/16,10.96.0.0/12,10.16.0.0/16,100.64.0.0/16
+# Internal ranges image URLs may lead to, such as an image server's; by default only public addresses. The pods that
+# download images are held to the same by deploy/dev/image-import-policy.yaml, so add the range there too.
+FJORD_IMAGE_ALLOWED_CIDRS=
 # DNS servers for VMs on a VPC subnet. A VPC cannot reach the cluster DNS service, so set a resolver the
 # VPC can reach (through the NAT gateway for public subnets). Empty keeps the cluster DNS.
 FJORD_VM_DNS_SERVERS=10.0.0.2
@@ -117,6 +120,13 @@ FJORD_VPC_DNS_ADDRESS=198.18.0.53
 # KubeVirt live-migrate VMs; the default is ReadWriteOnce. Draining a node migrates VMs only if KubeVirt's
 # eviction strategy is LiveMigrate.
 FJORD_KUBEVIRT_DISK_ACCESS_MODE=ReadWriteOnce
+# Image uploads: the largest file one may register (bytes, default 1 TiB), and CDI's upload proxy, whose
+# certificate is checked against the CA in ConfigMap cdi/cdi-uploadproxy-signer-bundle. The API does not check
+# the storage's free space before an upload: storage classes such as NFS report no capacity to Kubernetes. Keep
+# this limit well under the free space of the image storage class (deploy/kvirt sets 20 GiB). The nginx in
+# frontend/nginx.conf takes upload bodies up to 1 TiB; raise it too to go above that.
+FJORD_IMAGE_UPLOAD_MAX_BYTES=1099511627776
+FJORD_CDI_UPLOAD_PROXY_URL=https://cdi-uploadproxy.cdi.svc
 # HAProxy image that runs a load balancer. Set it when the nodes cannot pull from Docker Hub.
 FJORD_LOAD_BALANCER_IMAGE=docker.io/library/haproxy:3.4.10-alpine
 # Containers run as Kata pods: the RuntimeClass they use, and the namespace they are in. Without the
@@ -130,6 +140,9 @@ FJORD_CONTAINER_NAMESPACE=fjord-containers
 
 A VM on a subnet uses that subnet as its only NIC and as the launcher pod's default network, so the guest
 gets the subnet gateway as its default route over DHCP.
+
+A VM without a subnet is on the cluster's pod network. It reaches public addresses and the cluster DNS only, no private
+ranges such as an office network, and nothing connects to it (`deploy/dev/network-policies.yaml`). Its console works.
 
 A VPC takes a private CIDR from /16 to /28 (inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16)
 that must not overlap `FJORD_RESERVED_CIDRS`; its subnets must fall inside it.
@@ -217,9 +230,20 @@ kubectl apply -k deploy/kvirt
 ```
 
 A starting API changes the database schema, and an older image may not run on the new one. The API therefore
-starts only after a backup is written to the volume `fjord-postgres-backup`; there is a daily one too. Postgres
+starts only after a backup is written to the volume `fjord-postgres-backup`; there is a daily one too. Only
+the daily one has what is in the audit log. Postgres
 and the namespaces are not part of `deploy/kvirt`. The API reads the database password from the Secret
 `fjord-postgres`, which is only in the cluster.
+
+VMs that boot with UEFI (Windows ones, installed from an ISO or made from such an image) keep their firmware
+variables and TPM in a volume KubeVirt makes. KubeVirt needs a storage class for it in its own settings, which
+are not part of `deploy/kvirt`; without one, and without a default storage class, it refuses such a VM:
+
+```bash
+KUBEVIRT_VM_STATE_STORAGE_CLASS=kvirt ./scripts/install-kubevirt.sh   # sets it on a new or existing KubeVirt
+```
+
+The VM detail then says so for such a VM. The state volume belongs to the VM and goes when it is deleted.
 
 The API also does not start on a database without users unless the Secret `fjord-bootstrap-admin` has the first
 admin's password (10 characters or more). Make it before the first deploy with accounts, also before a branch trial,
@@ -257,6 +281,19 @@ COMMIT;
 SQL
 ```
 
+### HTTPS
+
+The console is served over HTTP until there is a certificate for its address. Then it is on HTTPS too, on node port
+30443. Restart `fjord-web` when the certificate is new or renewed:
+
+```bash
+kubectl -n fjord-system create secret tls fjord-web-tls --cert=<chain>.crt --key=<key>.key
+kubectl -n fjord-system rollout restart deploy/fjord-web
+```
+
+HTTP stays open next to it. Once users reach the console over HTTPS on port 443, set `FJORD_HTTPS_ONLY=true` on
+`fjord-web`, which sends HTTP there.
+
 ## Test Cluster Development
 
 The current test cluster runs on `cloudia@192.168.160.81`. Dev-only cluster
@@ -266,6 +303,7 @@ manifests are in `deploy/dev`:
 kubectl apply -f deploy/dev/fjord-namespaces.yaml
 kubectl apply -f deploy/dev/postgres.yaml
 kubectl apply -f deploy/dev/bootstrap-admin.yaml
+kubectl apply -f deploy/dev/image-import-policy.yaml
 ```
 
 On the control-plane VM, the backend can run against the cluster Postgres through

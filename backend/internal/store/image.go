@@ -21,6 +21,10 @@ var (
 	ErrImageOSTypeInvalid = errors.New("image os type must be linux or windows")
 	// ErrImageFormatInvalid is returned for a format other than disk or iso.
 	ErrImageFormatInvalid = errors.New("image format must be disk or iso")
+	// ErrImageIsISO is returned when a VM's disk would be made from an install ISO.
+	ErrImageIsISO = errors.New("an install iso cannot be a virtual machine's disk")
+	// ErrImageNotISO is returned when an install or driver ISO is a disk image.
+	ErrImageNotISO = errors.New("the image is not an iso")
 	// ErrImageFirmwareInvalid is returned for a firmware other than bios or efi.
 	ErrImageFirmwareInvalid = errors.New("image firmware must be bios or efi")
 )
@@ -105,7 +109,7 @@ RETURNING `+imageSelectColumns, id, projectID, input.Name, input.OSType, input.S
 // ListPublicImages returns the public images with how many VMs use each, across all projects.
 func (p *Postgres) ListPublicImages(ctx context.Context) ([]domain.Image, error) {
 	rows, err := p.pool.Query(ctx, `
-SELECT `+imageSelectColumns+`, (SELECT count(*) FROM virtual_machines v WHERE v.image_id = images.id)
+SELECT `+imageSelectColumns+`, (SELECT count(*) FROM virtual_machines v WHERE v.image_id = images.id OR v.driver_iso_image_id = images.id)
 FROM images
 WHERE scope = 'public'
 ORDER BY created_at DESC, name`)
@@ -139,7 +143,7 @@ func (p *Postgres) DeletePublicImage(ctx context.Context, imageID string) error 
 	if err := tx.QueryRow(ctx, `
 SELECT
   EXISTS (SELECT 1 FROM images WHERE scope = 'public' AND id = $1),
-  EXISTS (SELECT 1 FROM virtual_machines WHERE image_id = $1)`, imageID).Scan(&exists, &inUse); err != nil {
+  EXISTS (SELECT 1 FROM virtual_machines WHERE image_id = $1 OR driver_iso_image_id = $1)`, imageID).Scan(&exists, &inUse); err != nil {
 		return err
 	}
 	if !exists {
@@ -166,7 +170,7 @@ func (p *Postgres) DeleteImage(ctx context.Context, projectID string, imageID st
 	if err := tx.QueryRow(ctx, `
 SELECT
   EXISTS (SELECT 1 FROM images WHERE project_id = $1 AND id = $2),
-  EXISTS (SELECT 1 FROM virtual_machines WHERE image_id = $2)`, projectID, imageID).Scan(&exists, &inUse); err != nil {
+  EXISTS (SELECT 1 FROM virtual_machines WHERE image_id = $2 OR driver_iso_image_id = $2)`, projectID, imageID).Scan(&exists, &inUse); err != nil {
 		return err
 	}
 	if !exists {
@@ -331,6 +335,65 @@ RETURNING `+imageSelectColumns, id, projectID, input.Name, input.OSType, size, d
 	return image, err
 }
 
+// CreateUploadImage registers an image whose file is uploaded next: a project image, or a public one when
+// projectID is nil. It is Uploading until the file has been sent, and its cache is sized for the file.
+func (p *Postgres) CreateUploadImage(ctx context.Context, projectID *string, input domain.CreateUploadImageInput) (domain.Image, error) {
+	input.Name = strings.TrimSpace(input.Name)
+	if input.Name == "" {
+		return domain.Image{}, errors.New("image name is required")
+	}
+	if input.OSType != "linux" && input.OSType != "windows" {
+		return domain.Image{}, ErrImageOSTypeInvalid
+	}
+	if input.Format == "" {
+		input.Format = domain.ImageFormatDisk
+	}
+	if input.Format != domain.ImageFormatDisk && input.Format != domain.ImageFormatISO {
+		return domain.Image{}, ErrImageFormatInvalid
+	}
+	if input.VirtualSizeBytes <= 0 {
+		return domain.Image{}, errors.New("image size is required")
+	}
+	scope, idPrefix := "public", "public"
+	if projectID != nil {
+		scope, idPrefix = "project", *projectID
+	}
+	id := makeVirtualMachineID(idPrefix, input.Name)
+	var image domain.Image
+	err := p.pool.QueryRow(ctx, `
+INSERT INTO images (id, project_id, name, os_type, source_url, status, virtual_size_bytes, scope,
+  cache_volume, cache_status, source_kind, source_name, format, firmware)
+SELECT $1, $2, $3, $4, '', 'Uploading', $5, $6, $7, $8, $9, $10, $11, $12
+WHERE NOT EXISTS (
+  SELECT 1 FROM images WHERE scope = $6 AND project_id IS NOT DISTINCT FROM $2 AND lower(name) = lower($3)
+)
+ON CONFLICT (id) DO NOTHING
+RETURNING `+imageSelectColumns, id, projectID, input.Name, input.OSType, input.VirtualSizeBytes, scope, domain.ImageCacheVolumeName(id),
+		domain.ImageCachePending, domain.ImageSourceUpload, input.FileName, input.Format, domain.FirmwareBIOS).
+		Scan(imageColumns(&image)...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Image{}, ErrImageNameTaken
+	}
+	setMinRootDisk(&image)
+	return image, err
+}
+
+// FinishImageUpload records that an upload's file has been sent: CDI now converts it, and the image is
+// Importing until its cache is Ready. It reports false when the image is gone or no longer Uploading.
+func (p *Postgres) FinishImageUpload(ctx context.Context, imageID string) (bool, error) {
+	tag, err := p.pool.Exec(ctx, `UPDATE images SET status = 'Importing', progress = NULL WHERE id = $1 AND status = 'Uploading'`, imageID)
+	return tag.RowsAffected() == 1, err
+}
+
+// FailImageUpload fails an image whose upload broke off. It reports false when the image is gone or no longer
+// Uploading, so a finished upload is never failed late.
+func (p *Postgres) FailImageUpload(ctx context.Context, imageID, message string) (bool, error) {
+	tag, err := p.pool.Exec(ctx, `
+UPDATE images SET status = 'Failed', cache_status = $2, status_message = $3, progress = NULL
+WHERE id = $1 AND status = 'Uploading'`, imageID, domain.ImageCacheFailed, message)
+	return tag.RowsAffected() == 1, err
+}
+
 // ListImagesFillingFrom returns the images still being filled from a snapshot.
 func (p *Postgres) ListImagesFillingFrom(ctx context.Context, projectID, snapshotID string) ([]domain.Image, error) {
 	rows, err := p.pool.Query(ctx, `
@@ -359,12 +422,15 @@ func (p *Postgres) SetImageProgress(ctx context.Context, imageID string, progres
 	return err
 }
 
-// ImageFirmwareOfVM returns the OS type and firmware of the image a VM was made from.
+// ImageFirmwareOfVM returns the OS type and firmware a VM runs with, for an image made from it.
 func (p *Postgres) ImageFirmwareOfVM(ctx context.Context, projectID, vmID string) (string, string, error) {
 	var osType, firmware string
 	err := p.pool.QueryRow(ctx, `
-SELECT i.os_type, i.firmware
-FROM virtual_machines v JOIN images i ON i.id = v.image_id
-WHERE v.project_id = $1 AND v.id = $2`, projectID, vmID).Scan(&osType, &firmware)
+SELECT os_type, firmware
+FROM virtual_machines
+WHERE project_id = $1 AND id = $2`, projectID, vmID).Scan(&osType, &firmware)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = ErrNotFound
+	}
 	return osType, firmware, err
 }

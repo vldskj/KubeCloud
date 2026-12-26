@@ -9,6 +9,7 @@ import (
 )
 
 type Applier interface {
+	// Apply creates resource or updates the one with its name. It sets the object's UID in resource.
 	Apply(ctx context.Context, resource map[string]any) error
 	Delete(ctx context.Context, resource map[string]any) error
 	// Ensure creates resource unless one with its name exists, which it leaves as it is. One that is being
@@ -80,17 +81,35 @@ func (p *Provisioner) CreateVirtualMachine(ctx context.Context, plan domain.Virt
 	if p == nil || p.applier == nil {
 		return errors.New("kubevirt applier is not configured")
 	}
-	resources := BuildResources(p.namespace, p.storageClassName, plan)
-	if plan.Subnet != nil {
-		p.applySubnetDNS(resources.VirtualMachine, plan.VPCDNS)
+	return p.create(ctx, BuildResources(p.namespace, p.storageClassName, plan), plan.Subnet != nil, plan.VPCDNS)
+}
+
+// create makes the objects of a VM; inSubnet and vpcDNS say where it is and what it asks for names.
+func (p *Provisioner) create(ctx context.Context, resources Resources, inSubnet, vpcDNS bool) error {
+	if inSubnet {
+		p.applySubnetDNS(resources.VirtualMachine, vpcDNS)
 	}
-	if p.diskAccessMode != "" {
-		resources.DataVolume["spec"].(map[string]any)["pvc"].(map[string]any)["accessModes"] = []any{p.diskAccessMode}
+	for _, dv := range append([]map[string]any{resources.DataVolume}, resources.CDROMs...) {
+		if p.diskAccessMode != "" {
+			dv["spec"].(map[string]any)["pvc"].(map[string]any)["accessModes"] = []any{p.diskAccessMode}
+		}
+		if err := p.applier.Apply(ctx, dv); err != nil {
+			return err
+		}
 	}
-	if err := p.applier.Apply(ctx, resources.DataVolume); err != nil {
+	if err := p.applier.Apply(ctx, resources.VirtualMachine); err != nil || resources.FirstBoot == nil {
 		return err
 	}
-	return p.applier.Apply(ctx, resources.VirtualMachine)
+	// Made after the VM, whose pod waits for it, so the cluster deletes it with the VM and the API needs no right
+	// to read or delete Secrets.
+	vm := resources.VirtualMachine["metadata"].(map[string]any)
+	resources.FirstBoot["metadata"].(map[string]any)["ownerReferences"] = []any{map[string]any{
+		"apiVersion": resources.VirtualMachine["apiVersion"],
+		"kind":       resources.VirtualMachine["kind"],
+		"name":       vm["name"],
+		"uid":        vm["uid"],
+	}}
+	return p.applier.Apply(ctx, resources.FirstBoot)
 }
 
 func (p *Provisioner) DeleteVirtualMachine(ctx context.Context, vm domain.VirtualMachine) error {
@@ -106,7 +125,34 @@ func (p *Provisioner) DeleteVirtualMachine(ctx context.Context, vm domain.Virtua
 	for generation := 0; generation <= max(vm.RootDiskGeneration, vm.RevertDisk); generation++ {
 		errs = append(errs, p.DeleteRootDisk(ctx, vm, generation))
 	}
+	// The CD-ROMs still recorded: an eject records itself only after its disk is deleted.
+	if vm.InstallISOAttached {
+		errs = append(errs, p.deleteDisk(ctx, CDROMName(vm.ID, 0)))
+	}
+	if vm.DriverISOImageID != "" {
+		errs = append(errs, p.deleteDisk(ctx, CDROMName(vm.ID, 1)))
+	}
 	return errors.Join(errs...)
+}
+
+// EjectCDROM takes a CD-ROM out of a stopped VM and deletes the copy of the ISO in it. Doing it again changes
+// nothing.
+func (p *Provisioner) EjectCDROM(ctx context.Context, vm domain.VirtualMachine, index int) error {
+	if p == nil || p.applier == nil {
+		return errors.New("kubevirt applier is not configured")
+	}
+	err := p.applier.MutateVirtualMachine(ctx, p.namespace, vm.ID, func(obj map[string]any) bool {
+		spec := templateSpec(obj)
+		devices := spec["domain"].(map[string]any)["devices"].(map[string]any)
+		disks, diskGone := withoutNamed(devices["disks"].([]any), cdromDiskName(index))
+		volumes, volumeGone := withoutNamed(spec["volumes"].([]any), cdromDiskName(index))
+		devices["disks"], spec["volumes"] = disks, volumes
+		return diskGone || volumeGone
+	})
+	if err != nil && !errors.Is(err, ErrVirtualMachineNotFound) {
+		return err
+	}
+	return p.deleteDisk(ctx, CDROMName(vm.ID, index))
 }
 
 func (p *Provisioner) StartVirtualMachine(ctx context.Context, vm domain.VirtualMachine) error {

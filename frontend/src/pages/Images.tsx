@@ -1,7 +1,8 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Plus, Search, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { api } from "../api";
+import { api, imageUploadPath } from "../api";
+import { startUpload, useUploads } from "../uploads";
 import type { CreateImageRequest, Image } from "../api";
 import { projectPath, useProject } from "../app/Layout";
 import { keys, useImages, useVMs } from "../app/queries";
@@ -26,8 +27,12 @@ export function Images() {
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState("");
   const invalidate = () => queryClient.invalidateQueries({ queryKey: keys.images(projectId) });
+  const uploads = useUploads();
   const create = useMutation({
-    mutationFn: ({ image }: { image: CreateImageRequest; reset: () => void }) => api.createImage(projectId, image),
+    mutationFn: ({ image, file }: { image: CreateImageRequest; reset: () => void; file?: File }) =>
+      file
+        ? startUpload(file, (header) => api.createImage(projectId, { ...image, header }), (id) => imageUploadPath(projectId, id), () => void invalidate())
+        : api.createImage(projectId, image),
     onSuccess: (_, { reset }) => {
       reset();
       void invalidate();
@@ -49,6 +54,7 @@ export function Images() {
       <Breadcrumbs crumbs={[{ label: projectName, to: projectPath(projectId) }, { label: t.navImages }]} />
       {images.isError && <Alert tone="error">{errorText(images.error)}</Alert>}
       {deleteError && <Alert tone="error">{deleteError}</Alert>}
+      {uploads.length > 0 && <Alert tone="warning">{t.imgUploadKeepTab}</Alert>}
       <ListCard
         title={t.imgTitle}
         count={images.isSuccess ? all.length : undefined}
@@ -118,7 +124,7 @@ export function Images() {
           submitLabel={t.imgRegister}
           pending={create.isPending}
           error={create.error}
-          onSubmit={(image, close) => create.mutate({ image, reset: close })}
+          onSubmit={(image, close, file) => create.mutate({ image, reset: close, file })}
           onClose={() => {
             // Closing while saving would let the save's success close a dialog opened again.
             if (!create.isPending) {

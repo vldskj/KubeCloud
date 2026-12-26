@@ -10,32 +10,30 @@ import (
 )
 
 // ProjectLeftovers names what a project has in the cluster, as "kind name". What is being deleted already, or goes
-// with its owner, is left out. So are security groups, which the API sweeps when it starts.
-func (r *StatusReader) ProjectLeftovers(ctx context.Context, projectID string) ([]string, error) {
+// with its owner, is left out. So are security groups, which the API sweeps when it starts. kubernetesNamespace has
+// the control planes of Kubernetes clusters.
+func (r *StatusReader) ProjectLeftovers(ctx context.Context, kubernetesNamespace, projectID string) ([]string, error) {
 	if r == nil || r.client == nil {
 		return nil, errors.New("there is no cluster client")
 	}
 	var found []string
 	for _, kind := range []struct {
-		name       string
-		gvr        schema.GroupVersionResource
-		namespaced bool
+		name      string
+		gvr       schema.GroupVersionResource
+		namespace string
 	}{
-		{"VirtualMachine", schema.GroupVersionResource{Group: "kubevirt.io", Version: "v1", Resource: "virtualmachines"}, true},
-		{"DataVolume", dataVolumeGVR, true},
-		{"PersistentVolumeClaim", pvcGVR, true},
-		{"VolumeSnapshot", volumeSnapshotGVR, true},
-		{"Deployment", deployments, true},
-		{"Vpc", ovnVPCs, false},
-		{"Subnet", ovnSubnets, false},
+		{"VirtualMachine", schema.GroupVersionResource{Group: "kubevirt.io", Version: "v1", Resource: "virtualmachines"}, r.namespace},
+		{"DataVolume", dataVolumeGVR, r.namespace},
+		{"PersistentVolumeClaim", pvcGVR, r.namespace},
+		{"VolumeSnapshot", volumeSnapshotGVR, r.namespace},
+		{"Deployment", deployments, r.namespace},
+		{"TenantControlPlane", tenantControlPlanes, kubernetesNamespace},
+		{"Vpc", ovnVPCs, ""},
+		{"Subnet", ovnSubnets, ""},
 	} {
-		namespace := ""
-		if kind.namespaced {
-			namespace = r.namespace
-		}
-		list, err := r.client.Resource(kind.gvr).Namespace(namespace).List(ctx, metav1.ListOptions{LabelSelector: "fjord-cloud.io/project=" + projectID})
+		list, err := r.client.Resource(kind.gvr).Namespace(kind.namespace).List(ctx, metav1.ListOptions{LabelSelector: "fjord-cloud.io/project=" + projectID})
 		if apierrors.IsNotFound(err) {
-			continue // the cluster does not have this kind, as without kube-ovn or snapshots
+			continue // the cluster does not have this kind, as without kube-ovn, snapshots or Kamaji
 		}
 		if err != nil {
 			return nil, err

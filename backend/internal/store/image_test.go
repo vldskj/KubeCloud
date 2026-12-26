@@ -178,3 +178,97 @@ func TestVMFromSnapshotImageNeedsItsCache(t *testing.T) {
 		t.Fatalf("expected ErrImageNotReady, got %v", err)
 	}
 }
+
+func TestCreateUploadImageIsUploading(t *testing.T) {
+	db, ctx, sfx := openVolumeTestDB(t)
+	project := "platform"
+	image, err := db.CreateUploadImage(ctx, &project, domain.CreateUploadImageInput{
+		Name: "up-" + sfx, OSType: "linux", Format: domain.ImageFormatISO, FileName: "alpine-virt.iso", VirtualSizeBytes: 60 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if image.Status != "Uploading" || image.CacheStatus != domain.ImageCachePending || image.CacheVolume != domain.ImageCacheVolumeName(image.ID) {
+		t.Fatalf("state %s/%s/%q", image.Status, image.CacheStatus, image.CacheVolume)
+	}
+	if image.SourceKind != domain.ImageSourceUpload || image.SourceName != "alpine-virt.iso" || image.SourceURL != "" ||
+		image.Format != domain.ImageFormatISO || image.Firmware != domain.FirmwareBIOS || image.Scope != "project" {
+		t.Fatalf("%+v", image)
+	}
+	if image.VirtualSizeBytes == nil || *image.VirtualSizeBytes != 60<<20 || image.MinRootDiskBytes == nil {
+		t.Fatalf("size %v / %v", image.VirtualSizeBytes, image.MinRootDiskBytes)
+	}
+	if _, err := db.CreateUploadImage(ctx, &project, domain.CreateUploadImageInput{Name: "UP-" + sfx, OSType: "linux", FileName: "x.img", VirtualSizeBytes: 1}); err != ErrImageNameTaken {
+		t.Fatalf("same name: %v", err)
+	}
+	if _, err := db.CreateUploadImage(ctx, &project, domain.CreateUploadImageInput{Name: "upf-" + sfx, OSType: "linux", Format: "vmdk", FileName: "x.img", VirtualSizeBytes: 1}); err != ErrImageFormatInvalid {
+		t.Fatalf("bad format: %v", err)
+	}
+	public, err := db.CreateUploadImage(ctx, nil, domain.CreateUploadImageInput{Name: "pup-" + sfx, OSType: "linux", FileName: "c.qcow2", VirtualSizeBytes: 1 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.DeletePublicImage(context.Background(), public.ID) })
+	if public.Scope != "public" || public.Format != domain.ImageFormatDisk {
+		t.Fatalf("public %+v", public)
+	}
+}
+
+func TestFinishAndFailImageUpload(t *testing.T) {
+	db, ctx, sfx := openVolumeTestDB(t)
+	project := "platform"
+	done, err := db.CreateUploadImage(ctx, &project, domain.CreateUploadImageInput{Name: "upd-" + sfx, OSType: "linux", FileName: "a.img", VirtualSizeBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pct := 40
+	if err := db.SetImageProgress(ctx, done.ID, &pct); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.FinishImageUpload(ctx, done.ID); err != nil || !ok {
+		t.Fatalf("finish: %v %v", ok, err)
+	}
+	if got := findImage(t, db, ctx, project, done.ID); got.Status != "Importing" || got.Progress != nil {
+		t.Fatalf("after finish %s %v", got.Status, got.Progress)
+	}
+	if ok, _ := db.FinishImageUpload(ctx, done.ID); ok {
+		t.Fatal("finished twice")
+	}
+	if ok, _ := db.FailImageUpload(ctx, done.ID, "업로드가 끊겼습니다"); ok {
+		t.Fatal("failed an upload that had finished")
+	}
+
+	broken, err := db.CreateUploadImage(ctx, &project, domain.CreateUploadImageInput{Name: "upb-" + sfx, OSType: "linux", FileName: "b.img", VirtualSizeBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.FailImageUpload(ctx, broken.ID, "업로드가 끊겼습니다"); err != nil || !ok {
+		t.Fatalf("fail: %v %v", ok, err)
+	}
+	got := findImage(t, db, ctx, project, broken.ID)
+	if got.Status != "Failed" || got.CacheStatus != domain.ImageCacheFailed || got.StatusMessage != "업로드가 끊겼습니다" || got.Progress != nil {
+		t.Fatalf("after fail %+v", got)
+	}
+}
+
+func TestVMFromISOImageIsRefused(t *testing.T) {
+	db, ctx, sfx := openVolumeTestDB(t)
+	size := int64(60 << 20)
+	image, err := db.CreateImage(ctx, "platform", domain.CreateImageInput{Name: "iso-" + sfx, OSType: "linux", SourceURL: "https://example.com/a.iso", Format: domain.ImageFormatISO, VirtualSizeBytes: &size})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if image.Format != domain.ImageFormatISO {
+		t.Fatalf("format %q", image.Format)
+	}
+	_, err = db.CreateVirtualMachine(ctx, "platform", domain.CreateVirtualMachineInput{Name: "fromiso-" + sfx, ImageID: image.ID, MachineTypeID: "small"})
+	if !errors.Is(err, ErrImageIsISO) {
+		t.Fatalf("expected ErrImageIsISO, got %v", err)
+	}
+}
+
+func TestImageFirmwareOfMissingVMIsNotFound(t *testing.T) {
+	db, ctx, sfx := openVolumeTestDB(t)
+	if _, _, err := db.ImageFirmwareOfVM(ctx, "platform", "no-such-vm-"+sfx); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}

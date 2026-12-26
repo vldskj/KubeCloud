@@ -264,6 +264,25 @@ ALTER TABLE volumes
   ADD COLUMN IF NOT EXISTS revert_error text,
   ADD COLUMN IF NOT EXISTS revert_disk integer NOT NULL DEFAULT 0;
 
+-- What a VM runs and boots with, kept on the VM: an ISO install chooses them, and an image made from the VM reads
+-- them. A VM installed from an ISO has image_id set to the install ISO; install_iso_attached says whether it is
+-- still in the first CD-ROM, driver_iso_image_id is the driver ISO in the second.
+ALTER TABLE virtual_machines
+  ADD COLUMN IF NOT EXISTS os_type text NOT NULL DEFAULT 'linux',
+  ADD COLUMN IF NOT EXISTS firmware text NOT NULL DEFAULT 'bios',
+  ADD COLUMN IF NOT EXISTS install_iso_attached boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS driver_iso_image_id text;
+-- Like image_id, so an image delete and a VM create that picks it as driver ISO cannot both go through.
+DO $$ BEGIN
+  ALTER TABLE virtual_machines ADD CONSTRAINT virtual_machines_driver_iso_image_id_fkey
+    FOREIGN KEY (driver_iso_image_id) REFERENCES images(id);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+-- VMs made before the columns take their image's values; running it again changes nothing.
+UPDATE virtual_machines v SET os_type = i.os_type, firmware = i.firmware
+FROM images i
+WHERE i.id = v.image_id AND i.format = 'disk' AND (v.os_type, v.firmware) IS DISTINCT FROM (i.os_type, i.firmware);
+
 -- Admins manage machine types; the defaults go into an empty catalog only, so admin edits and deletions stick.
 INSERT INTO machine_types (id, name, cpu, memory_bytes, root_disk_bytes, enabled)
 SELECT * FROM (VALUES
@@ -299,7 +318,7 @@ SELECT * FROM (VALUES
 ) AS defaults (id, project_id, name, os_type, source_url, status, scope)
 WHERE EXISTS (SELECT 1 FROM first)
 ON CONFLICT (id) DO NOTHING;
-`+securityGroupSchema+seedDefaultSecurityGroups+floatingIPSchema+loadBalancerSchema+vpcDNSSchema+vmAddressSchema+containerSchema+accountSchema)
+`+securityGroupSchema+seedDefaultSecurityGroups+floatingIPSchema+loadBalancerSchema+vpcDNSSchema+vmAddressSchema+containerSchema+accountSchema+kubernetesClusterSchema+kubernetesWorkerSchema+auditSchema)
 	return err
 }
 
@@ -391,14 +410,16 @@ ORDER BY created_at DESC, name`, projectID)
 }
 
 const vmSelectColumns = "id, project_id, name, image_id, machine_type_id, subnet_id, status, created_at, cpu, memory_bytes, root_disk_bytes, " +
-	"root_disk_generation, revert_disk, COALESCE(reverting_to, ''), COALESCE(revert_error, '')"
+	"root_disk_generation, revert_disk, COALESCE(reverting_to, ''), COALESCE(revert_error, ''), os_type, firmware, install_iso_attached, " +
+	"COALESCE(driver_iso_image_id, '')"
 
 // scanVirtualMachine reads a row selected with vmSelectColumns.
 func scanVirtualMachine(row pgx.Row) (domain.VirtualMachine, error) {
 	var vm domain.VirtualMachine
 	var machineTypeID, subnetID *string
 	if err := row.Scan(&vm.ID, &vm.ProjectID, &vm.Name, &vm.ImageID, &machineTypeID, &subnetID, &vm.Status, &vm.CreatedAt,
-		&vm.CPU, &vm.MemoryBytes, &vm.RootDiskBytes, &vm.RootDiskGeneration, &vm.RevertDisk, &vm.RevertingTo, &vm.RevertError); err != nil {
+		&vm.CPU, &vm.MemoryBytes, &vm.RootDiskBytes, &vm.RootDiskGeneration, &vm.RevertDisk, &vm.RevertingTo, &vm.RevertError,
+		&vm.OSType, &vm.Firmware, &vm.InstallISOAttached, &vm.DriverISOImageID); err != nil {
 		return domain.VirtualMachine{}, err
 	}
 	if machineTypeID != nil {
@@ -461,6 +482,19 @@ func (p *Postgres) CreateVirtualMachine(ctx context.Context, projectID string, i
 	name := strings.TrimSpace(input.Name)
 	imageID := strings.TrimSpace(input.ImageID)
 	machineTypeID := strings.TrimSpace(input.MachineTypeID)
+	boot := input.Boot
+	if boot != nil {
+		if imageID != "" {
+			return domain.VirtualMachineProvisioningPlan{}, errors.New("give an image ID or an install ISO, not both")
+		}
+		imageID = strings.TrimSpace(boot.ISO)
+		if boot.OSType != "linux" && boot.OSType != "windows" {
+			return domain.VirtualMachineProvisioningPlan{}, ErrImageOSTypeInvalid
+		}
+		if strings.TrimSpace(boot.DriverISO) == imageID {
+			return domain.VirtualMachineProvisioningPlan{}, errors.New("the driver ISO must differ from the install ISO")
+		}
+	}
 	if name == "" || imageID == "" || (machineTypeID == "") == (input.Custom == nil) {
 		return domain.VirtualMachineProvisioningPlan{}, errors.New("name, image ID, and either a machine type ID or a custom size are required")
 	}
@@ -470,31 +504,48 @@ func (p *Postgres) CreateVirtualMachine(ctx context.Context, projectID string, i
 	}
 	defer tx.Rollback(ctx)
 
-	var image domain.Image
-	if err := tx.QueryRow(ctx, `
-SELECT `+imageSelectColumns+`
-FROM images
-WHERE id = $1 AND (project_id = $2 OR scope = 'public')`, imageID, projectID).
-		Scan(imageColumns(&image)...); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return domain.VirtualMachineProvisioningPlan{}, ErrImageNotFound
-		}
+	image, err := imageForVM(ctx, tx, projectID, imageID)
+	if err != nil {
 		return domain.VirtualMachineProvisioningPlan{}, err
 	}
-	setMinRootDisk(&image)
-	if image.Status != "Ready" {
-		return domain.VirtualMachineProvisioningPlan{}, fmt.Errorf("image %s is %s: %w", image.ID, image.Status, ErrImageNotReady)
-	}
-	if image.SourceKind != domain.ImageSourceURL && image.CacheStatus != domain.ImageCacheReady {
-		// No URL to download instead: the disk is cloned from the cache only.
-		return domain.VirtualMachineProvisioningPlan{}, fmt.Errorf("image %s cache is %s: %w", image.ID, image.CacheStatus, ErrImageNotReady)
+	var installISO, driverISO *domain.Image
+	osType, firmware := image.OSType, image.Firmware
+	if boot == nil {
+		if image.Format == domain.ImageFormatISO {
+			return domain.VirtualMachineProvisioningPlan{}, fmt.Errorf("image %s: %w", image.ID, ErrImageIsISO)
+		}
+		if image.Status != "Ready" {
+			return domain.VirtualMachineProvisioningPlan{}, fmt.Errorf("image %s is %s: %w", image.ID, image.Status, ErrImageNotReady)
+		}
+		if image.SourceKind != domain.ImageSourceURL && image.CacheStatus != domain.ImageCacheReady {
+			// No URL to download instead: the disk is cloned from the cache only.
+			return domain.VirtualMachineProvisioningPlan{}, fmt.Errorf("image %s cache is %s: %w", image.ID, image.CacheStatus, ErrImageNotReady)
+		}
+	} else {
+		if installISO, err = readyISO(image); err != nil {
+			return domain.VirtualMachineProvisioningPlan{}, err
+		}
+		if id := strings.TrimSpace(boot.DriverISO); id != "" {
+			drivers, err := imageForVM(ctx, tx, projectID, id)
+			if err != nil {
+				return domain.VirtualMachineProvisioningPlan{}, err
+			}
+			if driverISO, err = readyISO(drivers); err != nil {
+				return domain.VirtualMachineProvisioningPlan{}, err
+			}
+		}
+		// Windows installs need UEFI with Secure Boot and a TPM; Linux installers boot either way.
+		osType, firmware = boot.OSType, domain.FirmwareBIOS
+		if boot.OSType == "windows" {
+			firmware = domain.FirmwareEFI
+		}
 	}
 
 	size, err := resolveVirtualMachineSize(ctx, tx, machineTypeID, input.Custom)
 	if err != nil {
 		return domain.VirtualMachineProvisioningPlan{}, err
 	}
-	if image.MinRootDiskBytes != nil {
+	if boot == nil && image.MinRootDiskBytes != nil {
 		need := *image.MinRootDiskBytes
 		if image.CacheStatus == domain.ImageCacheReady {
 			// The disk is cloned from the cache, and a clone cannot be smaller than its source.
@@ -524,11 +575,16 @@ WHERE id = $1 AND project_id = $2`, subnetID, projectID).
 	}
 
 	vmID := makeVirtualMachineID(projectID, name)
+	var driverISOID string
+	if driverISO != nil {
+		driverISOID = driverISO.ID
+	}
 	vm, err := scanVirtualMachine(tx.QueryRow(ctx, `
-INSERT INTO virtual_machines (id, project_id, name, image_id, machine_type_id, subnet_id, status, cpu, memory_bytes, root_disk_bytes)
-VALUES ($1, $2, $3, $4, $5, $6, 'Provisioning', $7, $8, $9)
+INSERT INTO virtual_machines (id, project_id, name, image_id, machine_type_id, subnet_id, status, cpu, memory_bytes, root_disk_bytes,
+  os_type, firmware, install_iso_attached, driver_iso_image_id)
+VALUES ($1, $2, $3, $4, $5, $6, 'Provisioning', $7, $8, $9, $10, $11, $12, $13)
 RETURNING `+vmSelectColumns, vmID, projectID, name, imageID, nullableString(machineTypeID), nullableString(subnetID),
-		size.CPU, size.MemoryBytes, size.RootDiskBytes))
+		size.CPU, size.MemoryBytes, size.RootDiskBytes, osType, firmware, installISO != nil, nullableString(driverISOID)))
 	if isUniqueViolation(err) {
 		return domain.VirtualMachineProvisioningPlan{}, ErrVirtualMachineNameTaken
 	}
@@ -562,14 +618,67 @@ RETURNING `+vmSelectColumns, vmID, projectID, name, imageID, nullableString(mach
 	if err := tx.Commit(ctx); err != nil {
 		return domain.VirtualMachineProvisioningPlan{}, err
 	}
-	return domain.VirtualMachineProvisioningPlan{
+	plan := domain.VirtualMachineProvisioningPlan{
 		VirtualMachine: vm,
 		Image:          image,
 		Subnet:         subnet,
 		PrivateIP:      input.PrivateIP,
 		SecurityGroups: groups,
-		CloudInit:      normalizeCloudInit(input.CloudInit),
-	}, nil
+		InstallISO:     installISO,
+		DriverISO:      driverISO,
+	}
+	if boot == nil {
+		// An installer sets up its own accounts.
+		plan.CloudInit = normalizeCloudInit(input.CloudInit)
+	}
+	return plan, nil
+}
+
+// imageForVM reads an image the project may make VMs from: its own, or a public one.
+func imageForVM(ctx context.Context, tx pgx.Tx, projectID, imageID string) (domain.Image, error) {
+	var image domain.Image
+	if err := tx.QueryRow(ctx, `
+SELECT `+imageSelectColumns+`
+FROM images
+WHERE id = $1 AND (project_id = $2 OR scope = 'public')`, imageID, projectID).
+		Scan(imageColumns(&image)...); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.Image{}, ErrImageNotFound
+		}
+		return domain.Image{}, err
+	}
+	setMinRootDisk(&image)
+	return image, nil
+}
+
+// readyISO checks that an image can go in a CD-ROM: an ISO whose cache, the disk it is cloned from, is ready.
+func readyISO(image domain.Image) (*domain.Image, error) {
+	if image.Format != domain.ImageFormatISO {
+		return nil, fmt.Errorf("image %s: %w", image.ID, ErrImageNotISO)
+	}
+	if image.Status != "Ready" || image.CacheStatus != domain.ImageCacheReady {
+		return nil, fmt.Errorf("image %s is %s, cache %s: %w", image.ID, image.Status, image.CacheStatus, ErrImageNotReady)
+	}
+	return &image, nil
+}
+
+// EjectCDROM records that a VM's CD-ROM is empty: 0 is the install ISO, 1 the driver ISO. ErrNotFound when it
+// holds nothing. The install ISO stays the VM's image, so it is not deleted while the VM exists.
+func (p *Postgres) EjectCDROM(ctx context.Context, projectID, vmID string, index int) error {
+	query := `UPDATE virtual_machines SET install_iso_attached = false WHERE project_id = $1 AND id = $2 AND install_iso_attached`
+	if index == 1 {
+		query = `UPDATE virtual_machines SET driver_iso_image_id = NULL WHERE project_id = $1 AND id = $2 AND driver_iso_image_id IS NOT NULL`
+	} else if index != 0 {
+		return ErrNotFound
+	}
+	tag, err := p.pool.Exec(ctx, query, projectID, vmID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func normalizeCloudInit(input *domain.CloudInitConfig) *domain.CloudInitConfig {

@@ -180,6 +180,33 @@ func TestLoadBalancerRefusesVMOfAnotherVPC(t *testing.T) {
 	}
 }
 
+// The VM is in the load balancer's own VPC here, which does not happen, so that only its project can be the reason.
+func TestVMOfAnotherProjectIsNoTarget(t *testing.T) {
+	db := sgTestDB(t)
+	ctx := context.Background()
+	network, subnet := sgTestVPC(t, db, "crossvpc", 54)
+	vm := subnet.ID + "-vm"
+	lbTestVM(t, db, vm, "theirs", subnet.ID)
+	if _, err := db.pool.Exec(ctx, `UPDATE virtual_machines SET project_id = 'data' WHERE id = $1`, vm); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := db.CreateLoadBalancer(ctx, "platform", subnet.ID, "web", "10.54.1.10", []domain.LoadBalancerListenerInput{listener(80, 80, vm)}); !errors.Is(err, ErrLoadBalancerTarget) {
+		t.Errorf("load balancer: %v", err)
+	}
+
+	address := netip.MustParseAddr("203.0.113.77")
+	f, err := db.AllocateFloatingIP(ctx, "platform", []domain.IPRange{{First: address, Last: address}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = db.pool.Exec(ctx, `DELETE FROM floating_ips WHERE id = $1`, f.ID) })
+	target := domain.FloatingIPTarget{Type: domain.FloatingIPTargetVM, ID: vm, NetworkID: network.ID, PrivateIP: "10.54.1.5"}
+	if _, err := db.AttachFloatingIP(ctx, "platform", f.ID, target); !errors.Is(err, ErrFloatingIPTargetGone) {
+		t.Errorf("floating ip: %v", err)
+	}
+}
+
 func TestDeleteSubnetRefusedWithLoadBalancer(t *testing.T) {
 	db := sgTestDB(t)
 	ctx := context.Background()

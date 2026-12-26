@@ -394,6 +394,13 @@ FOR UPDATE`, projectID, subnetID).
 	if hasContainers {
 		return domain.Subnet{}, ErrSubnetHasContainers
 	}
+	var hasKubernetes bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM kubernetes_clusters WHERE subnet_id = $1)`, subnetID).Scan(&hasKubernetes); err != nil {
+		return domain.Subnet{}, err
+	}
+	if hasKubernetes {
+		return domain.Subnet{}, ErrSubnetHasKubernetes
+	}
 
 	if s.Type == "public" {
 		// Lock the parent network row so a concurrent public subnet creation cannot slip past this check.
@@ -416,6 +423,9 @@ FOR UPDATE`, projectID, subnetID).
 	}
 	if violatesForeignKey(err, "containers_subnet") {
 		return domain.Subnet{}, ErrSubnetHasContainers
+	}
+	if violatesForeignKey(err, "kubernetes_clusters_subnet") {
+		return domain.Subnet{}, ErrSubnetHasKubernetes
 	}
 	if violatesForeignKey(err, "vpc_dns_subnet") {
 		return domain.Subnet{}, ErrSubnetHostsDNS

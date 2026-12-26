@@ -31,7 +31,9 @@ export function VMList() {
   const [bulkError, setBulkError] = useState("");
   const failureText = useDeleteFailureText();
 
-  const imageNames = new Map((images.data ?? []).map((image) => [image.id, image.name]));
+  const imageNames = new Map(
+    (images.data ?? []).map((image) => [image.id, image.format === "iso" ? fill(t.vmIsoInstall, { name: image.name }) : image.name]),
+  );
   const networkNames = new Map((networks.data ?? []).map((network) => [network.id, network.name]));
   const all = vms.data ?? [];
   const statuses = [...new Set(all.map((vm) => vm.status))].sort();

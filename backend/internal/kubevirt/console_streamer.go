@@ -23,7 +23,8 @@ const consoleSubprotocol = "binary.k8s.io"
 type ConsoleStreamer struct {
 	namespace  string
 	restConfig *rest.Config
-	sessions   consoleSessions
+	sessions   consoleSessions // serial consoles
+	screens    consoleSessions // screens (VNC)
 	upgrader   websocket.Upgrader
 }
 
@@ -44,18 +45,34 @@ func NewConsoleStreamer(namespace string, kubeconfigPath string) (*ConsoleStream
 }
 
 func (s *ConsoleStreamer) StreamVirtualMachineConsole(w http.ResponseWriter, r *http.Request, vm domain.VirtualMachine) error {
-	if s == nil || s.restConfig == nil {
+	if s == nil {
 		return fmt.Errorf("kubevirt console streamer is not configured")
 	}
-	// KubeVirt drops the VM's current console connection when this one connects, so the session that
-	// is cut off is marked first and closes with ConsoleReplacedCloseCode.
-	session, previous := s.sessions.begin(vm.ID)
-	upstream, err := s.dial(r, vm.ID)
+	return s.stream(w, r, vm, "console", &s.sessions)
+}
+
+// StreamVirtualMachineScreen relays the VM's screen (VNC) the way StreamVirtualMachineConsole relays its serial
+// console. The browser speaks RFB over it.
+func (s *ConsoleStreamer) StreamVirtualMachineScreen(w http.ResponseWriter, r *http.Request, vm domain.VirtualMachine) error {
+	if s == nil {
+		return fmt.Errorf("kubevirt console streamer is not configured")
+	}
+	return s.stream(w, r, vm, "vnc", &s.screens)
+}
+
+func (s *ConsoleStreamer) stream(w http.ResponseWriter, r *http.Request, vm domain.VirtualMachine, subresource string, sessions *consoleSessions) error {
+	if s.restConfig == nil {
+		return fmt.Errorf("kubevirt console streamer is not configured")
+	}
+	// KubeVirt drops the VM's current connection when this one connects (for VNC too, without preserveSession),
+	// so the session that is cut off is marked first and closes with ConsoleReplacedCloseCode.
+	session, previous := sessions.begin(vm.ID)
+	upstream, err := s.dial(r, vm.ID, subresource)
 	if err != nil {
-		s.sessions.abort(vm.ID, session, previous)
+		sessions.abort(vm.ID, session, previous)
 		return err
 	}
-	defer s.sessions.end(vm.ID, session)
+	defer sessions.end(vm.ID, session)
 	client, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		_ = upstream.Close()
@@ -72,8 +89,8 @@ func (s *ConsoleStreamer) StreamVirtualMachineConsole(w http.ResponseWriter, r *
 	return nil
 }
 
-func (s *ConsoleStreamer) dial(r *http.Request, vmID string) (*websocket.Conn, error) {
-	target, err := consoleWebSocketURL(s.restConfig.Host, s.namespace, vmID)
+func (s *ConsoleStreamer) dial(r *http.Request, vmID string, subresource string) (*websocket.Conn, error) {
+	target, err := consoleWebSocketURL(s.restConfig.Host, s.namespace, vmID, subresource)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +114,8 @@ func (s *ConsoleStreamer) dial(r *http.Request, vmID string) (*websocket.Conn, e
 	return holder.conn, nil
 }
 
-func consoleWebSocketURL(host string, namespace string, vmID string) (string, error) {
+// consoleWebSocketURL is the KubeVirt subresource for a VMI's serial console ("console") or screen ("vnc").
+func consoleWebSocketURL(host string, namespace string, vmID string, subresource string) (string, error) {
 	parsed, err := url.Parse(host)
 	if err != nil {
 		return "", err
@@ -110,7 +128,7 @@ func consoleWebSocketURL(host string, namespace string, vmID string) (string, er
 	default:
 		return "", fmt.Errorf("unsupported kubernetes api scheme %q", parsed.Scheme)
 	}
-	parsed.Path = path.Join(parsed.Path, "apis", "subresources.kubevirt.io", "v1", "namespaces", namespace, "virtualmachineinstances", vmID, "console")
+	parsed.Path = path.Join(parsed.Path, "apis", "subresources.kubevirt.io", "v1", "namespaces", namespace, "virtualmachineinstances", vmID, subresource)
 	parsed.RawQuery = ""
 	return parsed.String(), nil
 }
@@ -183,9 +201,16 @@ func (s *ConsoleStreamer) ConsoleInUse(vmID string) bool {
 	return s != nil && s.sessions.inUse(vmID)
 }
 
+// ScreenInUse reports whether a browser is connected to the VM's screen through this API.
+func (s *ConsoleStreamer) ScreenInUse(vmID string) bool {
+	return s != nil && s.screens.inUse(vmID)
+}
+
 // proxyWebSockets copies messages both ways until either side closes. clientCloseCode is evaluated when
 // closing, so a session replaced meanwhile tells its browser why.
 func proxyWebSockets(client *websocket.Conn, upstream *websocket.Conn, clientCloseCode func() int) {
+	// Keys, pointer moves and serial input are small; a larger message is read whole into memory first.
+	client.SetReadLimit(consoleReadLimit)
 	var once sync.Once
 	closeBoth := func() {
 		code := clientCloseCode()

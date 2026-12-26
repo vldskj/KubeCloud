@@ -1,11 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeftRight, ClipboardPaste, Download, ExternalLink, FileText, Plug, RefreshCw, Unplug } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useParams } from "react-router-dom";
+import { useLocation, useParams } from "react-router-dom";
 import { api, CONSOLE_REPLACED_CLOSE_CODE, consoleStreamURL } from "../api";
 import { lastProjectId } from "../app/Layout";
 import { useI18n } from "../i18n";
 import { Alert, Badge, Button, Card, Empty, Spinner } from "../ui";
+import { ScreenConsole } from "./screenConsoleLazy";
 import { stripAnsi, useTerminal } from "./terminal";
 
 type ConsoleState = "checking" | "busy" | "connecting" | "connected" | "closed" | "replaced" | "unavailable";
@@ -302,17 +303,22 @@ export function ConsoleWindow() {
   const params = useParams();
   const projectId = params.projectId ?? lastProjectId();
   const vmId = params.vmId ?? "";
+  const screen = new URLSearchParams(useLocation().search).get("view") === "screen";
   const { t } = useI18n();
   const detail = useQuery({ queryKey: ["vm", projectId, vmId], queryFn: () => api.vm(projectId, vmId) });
   useEffect(() => {
-    document.title = `${detail.data?.virtualMachine.name ?? vmId} · ${t.consoleTitle}`;
-  }, [detail.data, vmId, t]);
+    document.title = `${detail.data?.virtualMachine.name ?? vmId} · ${screen ? t.screenTitle : t.consoleTitle}`;
+  }, [detail.data, vmId, t, screen]);
   if (detail.isLoading) {
     return <Empty title={<Spinner label={t.loading} />} />;
   }
   return (
     <div className="console-window">
-      <SerialConsole projectId={projectId} vmId={vmId} running={detail.data?.runtimeStatus === "Running"} standalone />
+      {screen ? (
+        <ScreenConsole projectId={projectId} vmId={vmId} running={detail.data?.runtimeStatus === "Running"} standalone />
+      ) : (
+        <SerialConsole projectId={projectId} vmId={vmId} running={detail.data?.runtimeStatus === "Running"} standalone />
+      )}
     </div>
   );
 }

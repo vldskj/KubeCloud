@@ -85,7 +85,11 @@ func (p *Provisioner) DeleteRootDisk(ctx context.Context, vm domain.VirtualMachi
 	if p == nil || p.applier == nil {
 		return errors.New("kubevirt applier is not configured")
 	}
-	name := RootDiskName(vm.ID, generation)
+	return p.deleteDisk(ctx, RootDiskName(vm.ID, generation))
+}
+
+// deleteDisk deletes a DataVolume and its claim, which outlives a DataVolume CDI has already let go of.
+func (p *Provisioner) deleteDisk(ctx context.Context, name string) error {
 	return errors.Join(
 		p.applier.Delete(ctx, map[string]any{"apiVersion": "cdi.kubevirt.io/v1beta1", "kind": "DataVolume",
 			"metadata": map[string]any{"name": name, "namespace": p.namespace}}),

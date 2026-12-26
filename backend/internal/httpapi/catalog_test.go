@@ -29,24 +29,28 @@ type fakeCatalogStore struct {
 	createSubnetErr error
 	deleteSubnetErr error
 	createImageErr  error
-	deleteImageErr  error
-	machineTypeErr  error
-	lastImageInput  domain.CreateImageInput
-	customSettings  domain.CustomMachineTypeSettings
-	volumes         []domain.Volume
-	groups          []domain.SecurityGroupDetail
-	vmGroups        map[string][]domain.SecurityGroupRef
-	onAddRule       func()
-	floatingIPs     []domain.FloatingIP
-	loadBalancers   []domain.LoadBalancer
-	chosenIPs       map[string]string        // by VM ID
-	dns             map[string]domain.VPCDNS // by VPC ID, with Network, Subnet and PrivateIP
-	onListAll       func()                   // runs after ListAllLoadBalancers has read
-	vmGroupsErr     error
-	removeTargetErr error // returned after the targets are removed
-	groupErr        error // creating or deleting a group, or adding a rule
-	snapshots       []domain.Snapshot
-	containers      []domain.Container // under containerMu
+	// beforeSnapshotImage runs as an image from a snapshot is recorded; a non-nil error fails the recording.
+	beforeSnapshotImage func() error
+	vmFirmwareErr       error // what ImageFirmwareOfVM fails with
+	deleteImageErr      error
+	machineTypeErr      error
+	lastImageInput      domain.CreateImageInput
+	customSettings      domain.CustomMachineTypeSettings
+	volumes             []domain.Volume
+	groups              []domain.SecurityGroupDetail
+	vmGroups            map[string][]domain.SecurityGroupRef
+	onAddRule           func()
+	floatingIPs         []domain.FloatingIP
+	loadBalancers       []domain.LoadBalancer
+	chosenIPs           map[string]string        // by VM ID
+	dns                 map[string]domain.VPCDNS // by VPC ID, with Network, Subnet and PrivateIP
+	onListAll           func()                   // runs after ListAllLoadBalancers has read
+	vmGroupsErr         error
+	removeTargetErr     error // returned after the targets are removed
+	groupErr            error // creating or deleting a group, or adding a rule
+	snapshots           []domain.Snapshot
+	containers          []domain.Container // under containerMu
+	progressSeen        []int              // image progress values recorded, under fakeImageMu
 }
 
 func (s *fakeCatalogStore) GetCustomMachineTypeSettings(context.Context) (domain.CustomMachineTypeSettings, error) {
@@ -67,9 +71,22 @@ type fakeStatusReader struct {
 }
 
 type recordingConsoleStreamer struct {
-	inUse  bool
-	called bool
-	vmID   string
+	inUse        bool
+	called       bool
+	vmID         string
+	screenInUse  bool
+	screenCalled bool
+}
+
+func (s *recordingConsoleStreamer) StreamVirtualMachineScreen(w http.ResponseWriter, _ *http.Request, vm domain.VirtualMachine) error {
+	s.screenCalled = true
+	s.vmID = vm.ID
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *recordingConsoleStreamer) ScreenInUse(string) bool {
+	return s.screenInUse
 }
 
 func (s *recordingConsoleStreamer) StreamVirtualMachineConsole(w http.ResponseWriter, _ *http.Request, vm domain.VirtualMachine) error {
@@ -164,6 +181,12 @@ func (s *fakeCatalogStore) CreateVirtualMachine(_ context.Context, projectID str
 		return domain.VirtualMachineProvisioningPlan{}, storepkg.ErrImageNotFound
 	case input.ImageID == "importing":
 		return domain.VirtualMachineProvisioningPlan{}, storepkg.ErrImageNotReady
+	case input.Boot != nil && input.Boot.ISO == "disk-image":
+		return domain.VirtualMachineProvisioningPlan{}, storepkg.ErrImageNotISO
+	case input.Boot != nil && input.Boot.OSType != "linux" && input.Boot.OSType != "windows":
+		return domain.VirtualMachineProvisioningPlan{}, storepkg.ErrImageOSTypeInvalid
+	case input.ImageID == "alpine-iso":
+		return domain.VirtualMachineProvisioningPlan{}, storepkg.ErrImageIsISO
 	case input.MachineTypeID == "missing":
 		return domain.VirtualMachineProvisioningPlan{}, storepkg.ErrMachineTypeNotFound
 	case input.MachineTypeID == "tiny":

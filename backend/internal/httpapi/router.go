@@ -40,6 +40,8 @@ type Store interface {
 	CreateVirtualMachine(ctx context.Context, projectID string, input domain.CreateVirtualMachineInput) (domain.VirtualMachineProvisioningPlan, error)
 	GetVirtualMachine(ctx context.Context, projectID string, vmID string) (domain.VirtualMachine, error)
 	DeleteVirtualMachine(ctx context.Context, projectID string, vmID string) error
+	// EjectCDROM records that a VM's CD-ROM (0 install ISO, 1 driver ISO) is empty; ErrNotFound if it was.
+	EjectCDROM(ctx context.Context, projectID, vmID string, index int) error
 	ListNetworks(ctx context.Context, projectID string) ([]domain.Network, error)
 	GetNetwork(ctx context.Context, projectID string, networkID string) (domain.Network, error)
 	CreateNetwork(ctx context.Context, projectID string, name string, cidr string) (domain.Network, error)
@@ -70,6 +72,10 @@ type Store interface {
 	ListVMsRevertingTo(ctx context.Context, projectID string, snapshotID string) ([]domain.VirtualMachine, error)
 	CreateSnapshotImage(ctx context.Context, projectID string, input domain.CreateSnapshotImageInput) (domain.Image, error)
 	ListImagesFillingFrom(ctx context.Context, projectID, snapshotID string) ([]domain.Image, error)
+	CreateUploadImage(ctx context.Context, projectID *string, input domain.CreateUploadImageInput) (domain.Image, error)
+	FinishImageUpload(ctx context.Context, imageID string) (bool, error)
+	FailImageUpload(ctx context.Context, imageID, message string) (bool, error)
+	SetImageProgress(ctx context.Context, imageID string, progress *int) error
 	ImageFirmwareOfVM(ctx context.Context, projectID, vmID string) (osType string, firmware string, err error)
 	CreateSnapshot(ctx context.Context, projectID string, name string, v domain.Volume) (domain.Snapshot, error)
 	ListSnapshots(ctx context.Context, projectID string) ([]domain.Snapshot, error)
@@ -163,6 +169,8 @@ type Provisioner interface {
 	CreateRootRevertDisk(ctx context.Context, vm domain.VirtualMachine) error
 	DeleteRootDisk(ctx context.Context, vm domain.VirtualMachine, generation int) error
 	UseRootDisk(ctx context.Context, vm domain.VirtualMachine, generation int) error
+	// EjectCDROM takes a CD-ROM out of a stopped VM and deletes the copy of the ISO in it.
+	EjectCDROM(ctx context.Context, vm domain.VirtualMachine, index int) error
 }
 
 // ImageCache keeps registered images imported in the cluster so VMs clone them instead of downloading.
@@ -207,6 +215,9 @@ type ConsoleStreamer interface {
 	StreamVirtualMachineConsole(w http.ResponseWriter, r *http.Request, vm domain.VirtualMachine) error
 	// ConsoleInUse reports whether a browser is connected to the VM's console; connecting again cuts it off.
 	ConsoleInUse(vmID string) bool
+	// StreamVirtualMachineScreen relays the VM's screen (VNC); ScreenInUse is ConsoleInUse for it.
+	StreamVirtualMachineScreen(w http.ResponseWriter, r *http.Request, vm domain.VirtualMachine) error
+	ScreenInUse(vmID string) bool
 }
 
 type noopProvisioner struct{}
@@ -247,6 +258,7 @@ func (noopProvisioner) DeleteVolumeDisk(context.Context, domain.Volume, int) err
 func (noopProvisioner) CreateRootRevertDisk(context.Context, domain.VirtualMachine) error { return nil }
 func (noopProvisioner) DeleteRootDisk(context.Context, domain.VirtualMachine, int) error  { return nil }
 func (noopProvisioner) UseRootDisk(context.Context, domain.VirtualMachine, int) error     { return nil }
+func (noopProvisioner) EjectCDROM(context.Context, domain.VirtualMachine, int) error      { return nil }
 
 type noopStatusReader struct{}
 
@@ -276,6 +288,14 @@ func (noopConsoleStreamer) StreamVirtualMachineConsole(http.ResponseWriter, *htt
 }
 
 func (noopConsoleStreamer) ConsoleInUse(string) bool {
+	return false
+}
+
+func (noopConsoleStreamer) StreamVirtualMachineScreen(http.ResponseWriter, *http.Request, domain.VirtualMachine) error {
+	return nil
+}
+
+func (noopConsoleStreamer) ScreenInUse(string) bool {
 	return false
 }
 
@@ -432,12 +452,20 @@ type Dependencies struct {
 	BootLogReader BootLogReader
 	// ImageCache imports newly registered images into the cluster; nil keeps images download-only.
 	ImageCache ImageCache
+	// ImageUploader sends uploaded image files into the cluster; nil refuses uploads.
+	ImageUploader ImageUploader
+	// ImageUploads tracks the uploads this process is streaming; required with ImageUploader.
+	ImageUploads *UploadTable
+	// ImageUploadMaxBytes is the largest file an upload may register.
+	ImageUploadMaxBytes int64
 	// VolumeStateReader works out volumes' status from the cluster; nil reports them from the store alone.
 	VolumeStateReader VolumeStateReader
 	// SnapshotStateReader reads snapshots from the cluster; nil turns snapshots off.
 	SnapshotStateReader SnapshotStateReader
 	// Containers runs containers; nil turns them off.
 	Containers ContainerCluster
+	// Kubernetes runs users' Kubernetes clusters; nil turns them off.
+	Kubernetes *Kubernetes
 }
 
 func NewRouter(version string, store Store) http.Handler {
@@ -463,13 +491,13 @@ func NewRouterWithProvisionerStatusReaderAndConsoleStreamer(version string, stor
 }
 
 func NewRouterWithDependencies(deps Dependencies) http.Handler {
-	router, _, _, _ := NewRouterWithSyncs(deps)
+	router, _, _, _, _ := NewRouterWithSyncs(deps)
 	return router
 }
 
-// NewRouterWithSyncs also returns the loops that keep load balancers, DNS servers and containers up to date. They
+// NewRouterWithSyncs also returns the loops that keep load balancers, DNS servers, containers and Kubernetes clusters up to date. They
 // share the VPC locks of the router's handlers, so no two change a VPC at the same time.
-func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VPCDNSSync, *ContainerSync) {
+func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VPCDNSSync, *ContainerSync, *KubernetesSync) {
 	version := deps.Version
 	store := deps.Store
 	provisioner := deps.Provisioner
@@ -524,6 +552,9 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 			"snapshots": snapshotsAvailable(r.Context(), deps.SnapshotStateReader),
 			// The console hides containers when this is false.
 			"containers": containersAvailable(r.Context(), deps),
+			// The console hides Kubernetes clusters when this is false, and offers these versions.
+			"kubernetes":         kubernetesAvailable(r.Context(), deps),
+			"kubernetesVersions": kubernetesVersions(deps),
 		})
 	})
 
@@ -586,7 +617,16 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 			return store.CreateImage(ctx, projectID, input)
 		}, func(request imageRequest) {
 			createImageFromSnapshot(w, r, store, provisioner, deps.SnapshotStateReader, vmLocks, projectID, request)
+		}, func(request imageRequest) {
+			registerUpload(w, r, deps, store, &projectID, request)
 		})
+	})
+
+	router.Put("/api/v1/projects/{projectID}/images/{imageID}/upload", func(w http.ResponseWriter, r *http.Request) {
+		projectID := chi.URLParam(r, "projectID")
+		receiveUpload(w, r, deps, store, func(ctx context.Context) ([]domain.Image, error) {
+			return store.ListImages(ctx, projectID)
+		}, "project")
 	})
 
 	// A public image is not deletable here: DeleteImage only matches the project's own images.
@@ -611,7 +651,13 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 	})
 
 	router.Post("/api/v1/admin/images", func(w http.ResponseWriter, r *http.Request) {
-		createImage(w, r, deps.ImageProber, deps.ImageCache != nil, store.CreatePublicImage, nil)
+		createImage(w, r, deps.ImageProber, deps.ImageCache != nil, store.CreatePublicImage, nil, func(request imageRequest) {
+			registerUpload(w, r, deps, store, nil, request)
+		})
+	})
+
+	router.Put("/api/v1/admin/images/{imageID}/upload", func(w http.ResponseWriter, r *http.Request) {
+		receiveUpload(w, r, deps, store, store.ListPublicImages, "public")
 	})
 
 	router.Delete("/api/v1/admin/images/{imageID}", func(w http.ResponseWriter, r *http.Request) {
@@ -697,14 +743,30 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 			SecurityGroupIDs []string                   `json:"securityGroupIds"`
 			CloudInit        *domain.CloudInitConfig    `json:"cloudInit"`
 			Volumes          []domain.CreateVolumeInput `json:"volumes"`
+			// Boot installs from an ISO onto a blank root disk, in place of imageId.
+			Boot *struct {
+				ISO       string `json:"iso"`
+				DriverISO string `json:"driverIso"`
+				OSType    string `json:"osType"`
+			} `json:"boot"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			writeError(w, http.StatusBadRequest, "INVALID_JSON", "request body must be valid JSON")
 			return
 		}
 		request.MachineTypeID = strings.TrimSpace(request.MachineTypeID)
-		if request.Name == "" || request.ImageID == "" || (request.MachineTypeID == "") == (request.Custom == nil) {
-			writeError(w, http.StatusBadRequest, "INVALID_VM_REQUEST", "name, imageId, and either machineTypeId or custom are required")
+		var boot *domain.BootFromISO
+		if request.Boot != nil {
+			boot = &domain.BootFromISO{ISO: strings.TrimSpace(request.Boot.ISO), DriverISO: strings.TrimSpace(request.Boot.DriverISO), OSType: request.Boot.OSType}
+			request.CloudInit = nil // an installer sets up its own accounts
+		}
+		imageGiven := request.ImageID != ""
+		if boot != nil {
+			// Exactly one of the two, and a driver ISO other than the install ISO.
+			imageGiven = request.ImageID == "" && boot.ISO != "" && (boot.DriverISO == "" || boot.DriverISO != boot.ISO)
+		}
+		if request.Name == "" || !imageGiven || (request.MachineTypeID == "") == (request.Custom == nil) {
+			writeError(w, http.StatusBadRequest, "INVALID_VM_REQUEST", "name, either imageId or boot.iso, and either machineTypeId or custom are required")
 			return
 		}
 		// The user name goes into cloud-init user data, useradd and chpasswd unquoted, so take only a plain
@@ -765,13 +827,15 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 		}
 		// The VM's new volumes exist before the VM so it can be created with them attached. Any failure
 		// below removes them again; the VM record stays as it always has.
-		newVolumes, code, err := createVolumes(r.Context(), store, provisioner, vmLocks, projectID, request.Volumes)
+		// From here on what is made must be finished or removed again, also when the client leaves meanwhile.
+		ctx := context.WithoutCancel(r.Context())
+		newVolumes, code, err := createVolumes(ctx, store, provisioner, vmLocks, projectID, request.Volumes)
 		if err != nil {
 			releaseIP()
 			writeVolumeError(w, code, err)
 			return
 		}
-		plan, err := store.CreateVirtualMachine(r.Context(), projectID, domain.CreateVirtualMachineInput{
+		plan, err := store.CreateVirtualMachine(ctx, projectID, domain.CreateVirtualMachineInput{
 			Name:             request.Name,
 			ImageID:          request.ImageID,
 			MachineTypeID:    request.MachineTypeID,
@@ -780,9 +844,10 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 			PrivateIP:        request.PrivateIP,
 			SecurityGroupIDs: request.SecurityGroupIDs,
 			CloudInit:        request.CloudInit,
+			Boot:             boot,
 		})
 		if err != nil {
-			removeVolumes(r.Context(), store, provisioner, newVolumes)
+			removeVolumes(ctx, store, provisioner, newVolumes)
 			if !errors.Is(err, storepkg.ErrPrivateIPTaken) { // then it is another VM's
 				releaseIP()
 			}
@@ -797,6 +862,12 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 				writeError(w, http.StatusConflict, "VM_NAME_TAKEN", "a virtual machine with this name already exists")
 			case errors.Is(err, storepkg.ErrImageNotFound):
 				writeError(w, http.StatusBadRequest, "INVALID_IMAGE", "imageId not found in this project")
+			case errors.Is(err, storepkg.ErrImageIsISO):
+				writeError(w, http.StatusBadRequest, "IMAGE_IS_ISO", "an install iso cannot be a virtual machine's disk")
+			case errors.Is(err, storepkg.ErrImageNotISO):
+				writeError(w, http.StatusBadRequest, "IMAGE_NOT_ISO", "boot.iso and boot.driverIso must be iso images")
+			case errors.Is(err, storepkg.ErrImageOSTypeInvalid):
+				writeError(w, http.StatusBadRequest, "IMAGE_OS_TYPE_INVALID", "osType must be linux or windows")
 			case errors.Is(err, storepkg.ErrImageNotReady):
 				writeError(w, http.StatusConflict, "IMAGE_NOT_READY", "image has not finished importing")
 			case errors.Is(err, storepkg.ErrMachineTypeNotFound):
@@ -814,9 +885,9 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 			return
 		}
 		for i := range newVolumes {
-			if err := store.AttachVolume(r.Context(), projectID, newVolumes[i].ID, plan.VirtualMachine.ID); err != nil {
+			if err := store.AttachVolume(ctx, projectID, newVolumes[i].ID, plan.VirtualMachine.ID); err != nil {
 				log.Printf("attach new volume %s to %s: %v", newVolumes[i].ID, plan.VirtualMachine.ID, err)
-				removeVolumes(r.Context(), store, provisioner, newVolumes)
+				removeVolumes(ctx, store, provisioner, newVolumes)
 				writeError(w, http.StatusInternalServerError, "VM_CREATE_FAILED", "failed to attach the new volumes")
 				return
 			}
@@ -825,12 +896,12 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 		plan.Volumes = newVolumes
 		if plan.Subnet != nil && deps.VPCDNS {
 			// Without a server yet the VM starts with the outside servers; the sync loop changes it later.
-			_, err := store.GetVPCDNS(r.Context(), plan.Subnet.NetworkID)
+			_, err := store.GetVPCDNS(ctx, plan.Subnet.NetworkID)
 			plan.VPCDNS = err == nil
 		}
 		if provisioner != nil {
-			if err := provisioner.CreateVirtualMachine(r.Context(), plan); err != nil {
-				removeVolumes(r.Context(), store, provisioner, newVolumes)
+			if err := provisioner.CreateVirtualMachine(ctx, plan); err != nil {
+				removeVolumes(ctx, store, provisioner, newVolumes)
 				log.Printf("provision virtual machine %s: %v", plan.VirtualMachine.ID, err)
 				writeError(w, http.StatusBadGateway, "VM_PROVISION_FAILED", "failed to provision virtual machine")
 				return
@@ -998,42 +1069,45 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"data": map[string]any{
-				"available": detail.ConsoleAvailable && detail.RuntimeStatus == "Running",
-				"inUse":     consoleStreamer.ConsoleInUse(vm.ID),
-				"message":   "KubeVirt console streaming is available while the VM is running",
+				"available":   detail.ConsoleAvailable && detail.RuntimeStatus == "Running",
+				"inUse":       consoleStreamer.ConsoleInUse(vm.ID),
+				"screenInUse": consoleStreamer.ScreenInUse(vm.ID),
+				"message":     "KubeVirt console streaming is available while the VM is running",
 			},
 		})
 	})
 
-	router.With(ownPages).Get("/api/v1/projects/{projectID}/vms/{vmID}/console/stream", func(w http.ResponseWriter, r *http.Request) {
-		vm, err := store.GetVirtualMachine(r.Context(), chi.URLParam(r, "projectID"), chi.URLParam(r, "vmID"))
-		if err != nil {
-			writeError(w, http.StatusNotFound, "VM_NOT_FOUND", "virtual machine was not found")
-			return
+	// streamWhileRunning relays a running VM's serial console or screen with stream.
+	streamWhileRunning := func(stream func(http.ResponseWriter, *http.Request, domain.VirtualMachine) error) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			vm, err := store.GetVirtualMachine(r.Context(), chi.URLParam(r, "projectID"), chi.URLParam(r, "vmID"))
+			if err != nil {
+				writeError(w, http.StatusNotFound, "VM_NOT_FOUND", "virtual machine was not found")
+				return
+			}
+			detail, err := statusReader.GetVirtualMachineDetail(r.Context(), vm)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "VM_CONSOLE_UNAVAILABLE", "failed to read console capability")
+				return
+			}
+			if !detail.ConsoleAvailable || detail.RuntimeStatus != "Running" {
+				writeError(w, http.StatusConflict, "VM_CONSOLE_UNAVAILABLE", "virtual machine console is available only while the VM is running")
+				return
+			}
+			if err := stream(w, r, vm); err != nil {
+				writeError(w, http.StatusBadGateway, "VM_CONSOLE_STREAM_FAILED", "failed to stream virtual machine console")
+				return
+			}
 		}
-		detail, err := statusReader.GetVirtualMachineDetail(r.Context(), vm)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "VM_CONSOLE_UNAVAILABLE", "failed to read console capability")
-			return
-		}
-		if !detail.ConsoleAvailable || detail.RuntimeStatus != "Running" {
-			writeError(w, http.StatusConflict, "VM_CONSOLE_UNAVAILABLE", "virtual machine console is available only while the VM is running")
-			return
-		}
-		if consoleStreamer == nil {
-			writeError(w, http.StatusNotImplemented, "VM_CONSOLE_NOT_CONFIGURED", "console streamer is not configured")
-			return
-		}
-		if err := consoleStreamer.StreamVirtualMachineConsole(w, r, vm); err != nil {
-			writeError(w, http.StatusBadGateway, "VM_CONSOLE_STREAM_FAILED", "failed to stream virtual machine console")
-			return
-		}
-	})
+	}
+	router.With(ownPages).Get("/api/v1/projects/{projectID}/vms/{vmID}/console/stream", streamWhileRunning(consoleStreamer.StreamVirtualMachineConsole))
+	router.With(ownPages).Get("/api/v1/projects/{projectID}/vms/{vmID}/vnc", streamWhileRunning(consoleStreamer.StreamVirtualMachineScreen))
 
 	registerVolumeRoutes(router, store, provisioner, deps.VolumeStateReader, deps.SnapshotStateReader, vmLocks)
 	registerSnapshotRoutes(router, store, provisioner, deps.SnapshotStateReader, deps.VolumeStateReader, vmLocks)
 	registerRevertRoutes(router, store, provisioner, deps.VolumeStateReader, deps.SnapshotStateReader, vmLocks)
 	registerVMRevertRoutes(router, store, provisioner, deps.SnapshotStateReader, vmLocks)
+	registerCDROMRoutes(router, store, provisioner, deps.SnapshotStateReader, vmLocks)
 
 	router.Get("/api/v1/projects/{projectID}/networks", func(w http.ResponseWriter, r *http.Request) {
 		networks, err := store.ListNetworks(r.Context(), chi.URLParam(r, "projectID"))
@@ -1335,6 +1409,8 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 				writeError(w, http.StatusConflict, "SUBNET_HAS_LOAD_BALANCERS", "subnet still has load balancers")
 			case errors.Is(err, storepkg.ErrSubnetHasContainers):
 				writeError(w, http.StatusConflict, "SUBNET_HAS_CONTAINERS", "subnet still has containers")
+			case errors.Is(err, storepkg.ErrSubnetHasKubernetes):
+				writeError(w, http.StatusConflict, "SUBNET_HAS_KUBERNETES_CLUSTERS", "subnet still has kubernetes clusters")
 			case errors.Is(err, storepkg.ErrSubnetHostsNATGateway):
 				writeError(w, http.StatusConflict, "SUBNET_HOSTS_NAT_GATEWAY", "subnet hosts the vpc nat gateway; delete the other public subnets first")
 			default:
@@ -1350,11 +1426,14 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 	loadBalancers.register(router)
 	containers := newContainerSync(store, networkProvisioner, deps.Containers, locks, deps.VPCDNS)
 	containerRoutes{deps, store, networkProvisioner, locks, loadBalancers, containers}.register(router)
+	kubernetes := newKubernetesSync(store, deps.Kubernetes, locks)
+	kubernetesRoutes{deps, store, locks, deps.Kubernetes, kubernetes}.register(router)
 
 	return router,
 		&LoadBalancerSync{routes: loadBalancers, failures: failureLog{"load balancer sync", map[string]time.Time{}}, waited: map[string]int{}},
 		&VPCDNSSync{dns: dns, vms: provisioner, failures: failureLog{"dns sync", map[string]time.Time{}}},
-		containers
+		containers,
+		kubernetes
 }
 
 var linuxUsername = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)

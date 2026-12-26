@@ -48,19 +48,26 @@ func TestAccounts(t *testing.T) {
 
 	vm := e.createVM(t, project, fmt.Sprintf("acc%d", time.Now().Unix()%100000), "")
 	e.waitRunning(t, project, vm)
-	open := theirs.openConsole(t, project, vm)
+	// Both kinds of console: the serial one and the screen.
+	open := map[string]*console{
+		"console": theirs.openConsole(t, project, vm),
+		"screen":  theirs.openStream(t, "/projects/"+project+"/vms/"+vm+"/vnc"),
+	}
 	e.mustCall(t, http.MethodDelete, membership, nil, http.StatusNoContent, nil)
 	theirs.mustCall(t, http.MethodGet, "/projects/"+project+"/vms", nil, http.StatusNotFound, nil)
 	removed, deadline := time.Now(), time.After(90*time.Second)
-	for {
-		select {
-		case _, ok := <-open.out:
-			if !ok {
-				t.Logf("the console ended %s after the removal", time.Since(removed).Round(time.Second))
-				return
+	for name, c := range open {
+	drain:
+		for {
+			select {
+			case _, ok := <-c.out:
+				if !ok {
+					t.Logf("the %s ended %s after the removal", name, time.Since(removed).Round(time.Second))
+					break drain
+				}
+			case <-deadline:
+				t.Fatalf("the %s is still open 90 seconds after the removal", name)
 			}
-		case <-deadline:
-			t.Fatal("the console is still open 90 seconds after the removal")
 		}
 	}
 }

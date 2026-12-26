@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -226,5 +227,67 @@ func TestVPCDeletedBeforeItIsMade(t *testing.T) {
 	router := NewRouterWithDependencies(Dependencies{Store: deletedMeanwhile{&fakeCatalogStore{}}, NetworkProvisioner: np})
 	if w := createNetworkRequest(router, `{"name":"app","cidr":"10.8.0.0/16"}`); w.Code != 404 || len(np.createdNetworks) != 0 {
 		t.Errorf("%d %s, made %v", w.Code, w.Body, np.createdNetworks)
+	}
+}
+
+// An upload is a change of its project from its first byte to its last, also through the audit log.
+func TestUploadKeepsItsProject(t *testing.T) {
+	const wait = 300 * time.Millisecond
+	f := newUploadFixture(1 << 40)
+	audit := &fakeAudit{}
+	a := newAccountTest(t, f.router, AccountOptions{BodyWait: wait, Audit: audit})
+	server := httptest.NewServer(a.api)
+	defer server.Close()
+	file := qcow2File(117440512, 300000)
+	for name, finishes := range map[string]bool{"finished": true, "stalled": false} {
+		_, image := f.register(t, "/api/v1/projects/mine/images", file, map[string]any{"name": name})
+		conn, err := net.Dial("tcp", server.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		upload := "/api/v1/projects/mine/images/" + image.ID + "/upload"
+		fmt.Fprintf(conn, "PUT %s HTTP/1.1\r\nHost: x\r\nCookie: %s=token-member\r\nContent-Length: %d\r\n\r\n", upload, sessionCookie, len(file))
+		// It takes longer than wait as a whole, but goes on.
+		rest := file
+		for range 4 {
+			if _, err := conn.Write(rest[:50000]); err != nil {
+				t.Fatal(err)
+			}
+			rest = rest[50000:]
+			time.Sleep(wait / 2)
+		}
+		a.want(a.send("root", "DELETE", "/api/v1/admin/projects/mine", ""), 409, "PROJECT_BUSY")
+		status := http.StatusBadGateway
+		if finishes {
+			status = http.StatusNoContent
+			if _, err := conn.Write(rest); err != nil {
+				t.Fatal(err)
+			}
+		}
+		answer, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if answer.StatusCode != status {
+			t.Errorf("%s: %s, want %d", name, answer.Status, status)
+		}
+		// The answer may come before the request's end is written.
+		found := false
+		for range 100 {
+			audit.mu.Lock()
+			found = slices.ContainsFunc(audit.entries, func(e domain.AuditEntry) bool {
+				return e.TargetID == image.ID && e.ProjectID == "mine" && e.UserID == "member" && e.Status == status
+			})
+			audit.mu.Unlock()
+			if found {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !found {
+			t.Errorf("%s: not in the audit log: %+v", name, audit.entries)
+		}
 	}
 }

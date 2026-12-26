@@ -306,3 +306,37 @@ func TestCreateImageRejectsAnUnreachableURL(t *testing.T) {
 		t.Fatalf("expected 400 IMAGE_SOURCE_UNREACHABLE and nothing stored, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestCreateURLImageWithFormat(t *testing.T) {
+	store := &fakeCatalogStore{}
+	router := NewRouterWithProvisioner("test", store, &recordingProvisioner{})
+	body := bytes.NewBufferString(`{"name":"virtio-win","osType":"windows","format":"iso","sourceUrl":"https://example.com/virtio-win.iso"}`)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/admin/images", body))
+	if rec.Code != http.StatusCreated || store.lastImageInput.Format != domain.ImageFormatISO {
+		t.Fatalf("%d %s, format %q", rec.Code, rec.Body.String(), store.lastImageInput.Format)
+	}
+
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/admin/images",
+		bytes.NewBufferString(`{"name":"x","format":"vmdk","sourceUrl":"https://example.com/x.vmdk"}`)))
+	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "IMAGE_FORMAT_INVALID" {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// An image behind an internal address would let users read what only the cluster can reach.
+func TestCreateImageRefusesInternalAddress(t *testing.T) {
+	store := &fakeCatalogStore{}
+	router := NewRouterWithDependencies(Dependencies{Version: "test", Store: store, ImageProber: fakeImageProber{err: fmt.Errorf("%w: 10.0.0.1", imageprobe.ErrBlocked)}})
+	for _, path := range []string{"/api/v1/projects/platform/images", "/api/v1/admin/images"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(`{"name":"inside","sourceUrl":"http://inside.example/a.img"}`)))
+		if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "IMAGE_SOURCE_BLOCKED" {
+			t.Errorf("%s: expected 400 IMAGE_SOURCE_BLOCKED, got %d: %s", path, rec.Code, rec.Body.String())
+		}
+	}
+	if len(store.images) != 0 {
+		t.Errorf("expected nothing stored, got %v", store.images)
+	}
+}

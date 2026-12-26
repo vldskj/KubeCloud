@@ -36,10 +36,7 @@ var (
 // when the VM starts. Nothing ever runs on the cache, so it asks CDI to bind its volume immediately even on
 // storage classes that wait for a consumer.
 func BuildImageCacheDataVolume(namespace, storageClassName, accessMode string, image domain.Image) map[string]any {
-	size := int64(1) << 30
-	if image.MinRootDiskBytes != nil {
-		size = domain.ImageCacheBytes(*image.MinRootDiskBytes)
-	}
+	size := imageCacheBytes(image)
 	if accessMode == "" {
 		accessMode = "ReadWriteOnce"
 	}
@@ -73,8 +70,11 @@ func BuildImageCacheDataVolume(namespace, storageClassName, accessMode string, i
 
 // imageCacheSource is where a cache is filled from: the image's URL, or the root disk snapshot it was made from.
 func imageCacheSource(namespace string, image domain.Image) map[string]any {
-	if image.SourceKind == domain.ImageSourceSnapshot {
+	switch image.SourceKind {
+	case domain.ImageSourceSnapshot:
 		return map[string]any{"snapshot": map[string]any{"namespace": namespace, "name": SnapshotName(image.SourceSnapshotID)}}
+	case domain.ImageSourceUpload:
+		return map[string]any{"upload": map[string]any{}}
 	}
 	return map[string]any{"http": map[string]any{"url": image.SourceURL}}
 }
@@ -82,8 +82,12 @@ func imageCacheSource(namespace string, image domain.Image) map[string]any {
 // imageSourceKey tells a cache apart from one of an earlier image of the same name. A URL image's key is its
 // URL, as it was before other sources existed, so caches made then still match.
 func imageSourceKey(image domain.Image) string {
-	if image.SourceKind == domain.ImageSourceSnapshot {
+	switch image.SourceKind {
+	case domain.ImageSourceSnapshot:
 		return "snapshot:" + image.SourceSnapshotID
+	case domain.ImageSourceUpload:
+		// The ID comes from the name, so the time tells this registration from an earlier one of the same name.
+		return "upload:" + image.ID + ":" + strconv.FormatInt(image.CreatedAt.UnixNano(), 10)
 	}
 	return image.SourceURL
 }
@@ -93,6 +97,17 @@ type ImageSnapshotSource interface {
 	// SnapshotState reports whether the snapshot still exists, is ready to be copied, or has failed.
 	SnapshotState(ctx context.Context, projectID, snapshotID string) (exists bool, ready bool, failed bool, err error)
 }
+
+// UploadActivity tells which image uploads this process is streaming now.
+type UploadActivity interface {
+	Active(imageID string) bool
+}
+
+// imageUploadBroken is the message of an image whose upload stopped before its file was sent.
+const imageUploadBroken = "업로드가 끊겼습니다"
+
+// UploadStartWindow is how long a registered upload may wait for its file before it counts as abandoned.
+const UploadStartWindow = 10 * time.Minute
 
 // imageDataLost is the message of an image whose cache is gone with nothing left to fill it again from.
 const imageDataLost = "이미지 데이터가 사라졌습니다"
@@ -108,6 +123,8 @@ type ImageCacheStore interface {
 	ImageCacheVolumes(ctx context.Context) (map[string]bool, error)
 	// SetImageProgress records how far an image has been filled; nil clears it.
 	SetImageProgress(ctx context.Context, imageID string, progress *int) error
+	// FailImageUpload fails an image that is still Uploading; it reports false otherwise.
+	FailImageUpload(ctx context.Context, imageID, message string) (bool, error)
 }
 
 // ImageCache imports images into the cluster and tracks their caches.
@@ -119,10 +136,28 @@ type ImageCache struct {
 	reader           *StatusReader
 	store            ImageCacheStore
 	snapshots        ImageSnapshotSource
+	uploads          UploadActivity
+	started          time.Time
 }
 
 func NewImageCache(namespace, storageClassName, accessMode string, applier Applier, reader *StatusReader, store ImageCacheStore, snapshots ImageSnapshotSource) *ImageCache {
 	return &ImageCache{namespace: namespace, storageClassName: storageClassName, accessMode: accessMode, applier: applier, reader: reader, store: store, snapshots: snapshots}
+}
+
+// WithUploads tells the cache which uploads are being streamed, and when this process started: an upload
+// registered before then was cut off by the restart.
+func (c *ImageCache) WithUploads(uploads UploadActivity, started time.Time) *ImageCache {
+	c.uploads, c.started = uploads, started
+	return c
+}
+
+// uploadAbandoned reports whether an Uploading image has nobody sending its file: it is not being streamed, and
+// it was registered before this process started or long enough ago that its upload would have begun.
+func (c *ImageCache) uploadAbandoned(image domain.Image) bool {
+	if c.uploads != nil && c.uploads.Active(image.ID) {
+		return false
+	}
+	return image.CreatedAt.Before(c.started) || time.Since(image.CreatedAt) > UploadStartWindow
 }
 
 // Run reconciles every interval until ctx ends. The API runs as a single replica, so one loop owns caches.
@@ -163,6 +198,14 @@ func (c *ImageCache) ReconcileOnce(ctx context.Context) error {
 }
 
 func (c *ImageCache) reconcileImage(ctx context.Context, image domain.Image) error {
+	uploading := image.Status == "Uploading"
+	if uploading && c.uploadAbandoned(image) {
+		failed, err := c.store.FailImageUpload(ctx, image.ID, imageUploadBroken)
+		if err != nil || !failed {
+			return err // !failed: the upload finished after the images were listed, and its volume is the image's
+		}
+		return c.deleteVolume(ctx, image.CacheVolume)
+	}
 	from := domain.ImageCacheState{CacheVolume: image.CacheVolume, CacheStatus: image.CacheStatus, Status: image.Status, StatusMessage: image.StatusMessage}
 	state := from
 	if state.CacheStatus == "" {
@@ -184,7 +227,8 @@ func (c *ImageCache) reconcileImage(ctx context.Context, image domain.Image) err
 	ready := func() {
 		progress = nil
 		state.CacheStatus = domain.ImageCacheReady
-		if state.Status == "Importing" {
+		// CDI may finish converting before the uploader records that the file was sent.
+		if state.Status == "Importing" || state.Status == "Uploading" {
 			state.Status, state.StatusMessage = "Ready", ""
 		}
 	}
@@ -194,7 +238,10 @@ func (c *ImageCache) reconcileImage(ctx context.Context, image domain.Image) err
 		// VMs clone the cache's volume; if it is gone, import it again and let VMs download meanwhile.
 		if _, err := c.reader.get(ctx, pvcGVR, state.CacheVolume); apierrors.IsNotFound(err) {
 			state.CacheStatus = domain.ImageCachePending
-			if image.SourceKind == domain.ImageSourceSnapshot {
+			if image.SourceKind == domain.ImageSourceUpload {
+				// The uploaded file is not kept anywhere else.
+				fail(imageDataLost)
+			} else if image.SourceKind == domain.ImageSourceSnapshot {
 				// Only the snapshot can fill it again; without it the image is gone for good.
 				if exists, _, _, err := c.snapshots.SnapshotState(ctx, image.ProjectID, image.SourceSnapshotID); err != nil {
 					return err
@@ -233,6 +280,9 @@ func (c *ImageCache) reconcileImage(ctx context.Context, image domain.Image) err
 		case statusField(dv, "phase") == "Failed":
 			fail("the image import failed")
 			_ = c.deleteVolume(ctx, state.CacheVolume)
+		case uploading:
+			// The uploader records progress from the bytes it sends; CDI reports none, and no import events,
+			// until the file is in.
 		default:
 			progress = dataVolumeProgress(dv)
 			pvc, err := c.reader.get(ctx, pvcGVR, state.CacheVolume)

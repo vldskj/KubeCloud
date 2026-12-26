@@ -173,3 +173,52 @@ func TestVPCDNS(t *testing.T) {
 		}
 	}
 }
+
+func TestImageUploadMaxBytes(t *testing.T) {
+	t.Setenv("FJORD_IMAGE_UPLOAD_MAX_BYTES", "")
+	if got, err := Load().ImageUploadMaxBytes(); err != nil || got != 1<<40 {
+		t.Fatalf("default: %d %v", got, err)
+	}
+	t.Setenv("FJORD_IMAGE_UPLOAD_MAX_BYTES", "53687091200")
+	if got, err := Load().ImageUploadMaxBytes(); err != nil || got != 50<<30 {
+		t.Fatalf("set: %d %v", got, err)
+	}
+	for _, bad := range []string{"0", "-1", "50G"} {
+		t.Setenv("FJORD_IMAGE_UPLOAD_MAX_BYTES", bad)
+		if _, err := Load().ImageUploadMaxBytes(); err == nil {
+			t.Fatalf("%q accepted", bad)
+		}
+	}
+	if got := Load().CDIUploadProxyURL; got != "https://cdi-uploadproxy.cdi.svc" {
+		t.Fatalf("proxy %q", got)
+	}
+}
+
+func TestImageAllowedPrefixes(t *testing.T) {
+	if prefixes, err := Load().ImageAllowedPrefixes(); err != nil || len(prefixes) != 0 {
+		t.Errorf("default: %v %v, want none", prefixes, err)
+	}
+	t.Setenv("FJORD_IMAGE_ALLOWED_CIDRS", "10.1.2.0/24, 192.168.7.9/32")
+	if prefixes, err := Load().ImageAllowedPrefixes(); err != nil || len(prefixes) != 2 || prefixes[1].String() != "192.168.7.9/32" {
+		t.Errorf("got %v %v", prefixes, err)
+	}
+	t.Setenv("FJORD_IMAGE_ALLOWED_CIDRS", "images.example")
+	if _, err := Load().ImageAllowedPrefixes(); err == nil {
+		t.Error("a name was accepted")
+	}
+}
+
+func TestKubernetes(t *testing.T) {
+	if versions, limit, err := Load().Kubernetes(); err != nil || len(versions) != 0 || limit != 5 {
+		t.Errorf("default: %v, %d, %v", versions, limit, err)
+	}
+	t.Setenv("FJORD_KUBERNETES_VERSIONS", "v1.36.0,v1.37.0")
+	t.Setenv("FJORD_KUBERNETES_MAX_CLUSTERS", "2")
+	if versions, limit, err := Load().Kubernetes(); err != nil || strings.Join(versions, " ") != "v1.37.0 v1.36.0" || limit != 2 {
+		t.Errorf("set: %v, %d, %v", versions, limit, err)
+	}
+	t.Setenv("FJORD_KUBERNETES_MAX_CLUSTERS", "many")
+	if _, _, err := Load().Kubernetes(); err == nil {
+		t.Error("took a limit that is no number")
+	}
+}

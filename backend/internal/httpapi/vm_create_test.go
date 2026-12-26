@@ -26,6 +26,8 @@ type recordingProvisioner struct {
 	reverts      revertCalls
 	dnsCalls     []string
 	roots        rootCalls
+	ejected      []string // vmID@cdrom index
+	createCtxErr error    // the state of CreateVirtualMachine's context
 }
 
 func (p *recordingProvisioner) creating() {
@@ -34,9 +36,10 @@ func (p *recordingProvisioner) creating() {
 	}
 }
 
-func (p *recordingProvisioner) CreateVirtualMachine(_ context.Context, plan domain.VirtualMachineProvisioningPlan) error {
+func (p *recordingProvisioner) CreateVirtualMachine(ctx context.Context, plan domain.VirtualMachineProvisioningPlan) error {
 	p.creating()
 	p.plans = append(p.plans, plan)
+	p.createCtxErr = ctx.Err()
 	return p.createErr
 }
 
@@ -264,6 +267,7 @@ func TestCreateVirtualMachineMapsCatalogErrors(t *testing.T) {
 		wantCode   string
 	}{
 		{"unknown image", `{"name":"web-1","imageId":"missing","machineTypeId":"small"}`, http.StatusBadRequest, "INVALID_IMAGE"},
+		{"install iso", `{"name":"web-1","imageId":"alpine-iso","machineTypeId":"small"}`, http.StatusBadRequest, "IMAGE_IS_ISO"},
 		{"image not ready", `{"name":"web-1","imageId":"importing","machineTypeId":"small"}`, http.StatusConflict, "IMAGE_NOT_READY"},
 		{"unknown machine type", `{"name":"web-1","imageId":"platform-cirros","machineTypeId":"missing"}`, http.StatusBadRequest, "INVALID_MACHINE_TYPE"},
 		{"machine type disk too small", `{"name":"web-1","imageId":"platform-cirros","machineTypeId":"tiny"}`, http.StatusBadRequest, "MACHINE_TYPE_DISK_TOO_SMALL"},
@@ -333,4 +337,35 @@ func TestCreateVirtualMachineRejectsInvalidUsername(t *testing.T) {
 			t.Fatalf("username %q: got %d %s", name, rec.Code, rec.Body.String())
 		}
 	}
+}
+
+// The browser may leave while a VM is being made, as when its page goes elsewhere. The VM is recorded by then, so
+// it is made in the cluster all the same, not left Provisioning with half its disks.
+func TestCreateVirtualMachineFinishesAfterTheClientLeaves(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	store := &leavingStore{leave: cancel, fakeCatalogStore: &fakeCatalogStore{createdPlan: domain.VirtualMachineProvisioningPlan{
+		VirtualMachine: domain.VirtualMachine{ID: "platform-web-01", ProjectID: "platform", Name: "web-01", Status: "Provisioning"},
+	}}}
+	provisioner := &recordingProvisioner{}
+	router := NewRouterWithProvisioner("test", store, provisioner)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/projects/platform/vms",
+		bytes.NewBufferString(`{"name":"web-01","imageId":"platform-cirros","machineTypeId":"small"}`)).WithContext(ctx)
+	router.ServeHTTP(httptest.NewRecorder(), req)
+	if len(provisioner.plans) != 1 || provisioner.createCtxErr != nil {
+		t.Fatalf("provisioned %d times, context %v", len(provisioner.plans), provisioner.createCtxErr)
+	}
+}
+
+// leavingStore is there when the client leaves: as the VM is recorded.
+type leavingStore struct {
+	*fakeCatalogStore
+	leave func()
+}
+
+func (s *leavingStore) CreateVirtualMachine(ctx context.Context, projectID string, input domain.CreateVirtualMachineInput) (domain.VirtualMachineProvisioningPlan, error) {
+	s.leave()
+	if ctx.Err() != nil {
+		return domain.VirtualMachineProvisioningPlan{}, ctx.Err()
+	}
+	return s.fakeCatalogStore.CreateVirtualMachine(ctx, projectID, input)
 }

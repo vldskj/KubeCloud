@@ -90,7 +90,7 @@ export type Image = {
   name: string;
   osType: string;
   sourceUrl: string;
-  status: string; // Importing | Ready | Failed
+  status: string; // Uploading | Importing | Ready | Failed
   createdAt: string;
   scope: "public" | "project"; // public images come from an admin and every project can use them
   virtualSizeBytes?: number; // missing when the size could not be read (non-qcow2 image)
@@ -122,6 +122,12 @@ export type VirtualMachine = {
   privateIp?: string; // in the VM list only, while the VM runs
   revertingTo?: string; // the snapshot its root disk is being reverted to
   revertError?: string; // why the last revert of its root disk failed
+  osType: string; // linux or windows
+  firmware: string; // bios or efi
+  // A VM installed from an ISO: imageId is the install ISO, still in CD-ROM 0 while installIsoAttached, and
+  // driverIsoImageId the driver ISO in CD-ROM 1.
+  installIsoAttached: boolean;
+  driverIsoImageId?: string;
 };
 
 export type MachineSize = {
@@ -308,6 +314,7 @@ export type Container = Omit<ContainerInput, "securityGroupIds"> & {
 export type ConsoleCapability = {
   available: boolean;
   inUse: boolean; // another browser or client holds the serial console
+  screenInUse?: boolean; // another browser holds the screen
   message: string;
 };
 
@@ -324,7 +331,9 @@ export type PreflightResult = {
 
 export type CreateVirtualMachineRequest = {
   name: string;
-  imageId: string;
+  // Exactly one of the two: a disk image, or an ISO install onto a blank root disk (no cloud-init then).
+  imageId?: string;
+  boot?: { iso: string; driverIso?: string; osType: "linux" | "windows" };
   // Exactly one of the two.
   machineTypeId?: string;
   custom?: MachineSize;
@@ -380,11 +389,20 @@ export type NewVolume = { name: string; sizeGiB: number };
 export type CreateImageRequest = {
   name: string;
   osType?: string; // defaults to the source VM's for a snapshot or a VM
-  source?: "url" | "snapshot" | "vm"; // url when left out
+  source?: "url" | "upload" | "snapshot" | "vm"; // url when left out
   sourceUrl?: string;
   snapshotId?: string; // a ready root disk snapshot
   vmId?: string; // a stopped VM, snapshotted first
+  format?: "disk" | "iso"; // disk when left out
+  // An upload's file, sent next with PUT to imageUploadPath: its name, size and first 512 bytes in base64.
+  fileName?: string;
+  fileBytes?: number;
+  header?: string;
 };
+
+// imageUploadPath is where an uploaded image's file goes: projectId null for a public image.
+export const imageUploadPath = (projectId: string | null, imageId: string) =>
+  `${import.meta.env.VITE_API_BASE_URL ?? ""}/api/v1${projectId ? `/projects/${projectId}` : "/admin"}/images/${imageId}/upload`;
 
 // Same origin by default: nginx (deployed) and the Vite dev server (npm run dev) proxy /api to the API.
 const apiBaseUrl = import.meta.env.VITE_API_BASE_URL ?? "";
@@ -491,6 +509,8 @@ export const api = {
   startVM: (projectId: string, vmId: string) => request<void>("POST", `${vmPath(projectId, vmId)}/start`),
   stopVM: (projectId: string, vmId: string) => request<void>("POST", `${vmPath(projectId, vmId)}/stop`),
   restartVM: (projectId: string, vmId: string) => request<void>("POST", `${vmPath(projectId, vmId)}/restart`),
+  // Takes an ISO out of a stopped VM: CD-ROM 0 holds the install ISO, 1 the driver ISO.
+  ejectCdrom: (projectId: string, vmId: string, index: 0 | 1) => request<void>("DELETE", `${vmPath(projectId, vmId)}/cdroms/${index}`),
   console: (projectId: string, vmId: string) => data<ConsoleCapability>("GET", `${vmPath(projectId, vmId)}/console`),
   bootLog: (projectId: string, vmId: string) => data<{ log: string }>("GET", `${vmPath(projectId, vmId)}/console/log`),
 
@@ -597,6 +617,7 @@ function streamURL(path: string): string {
 }
 
 export const consoleStreamURL = (projectId: string, vmId: string) => streamURL(`${vmPath(projectId, vmId)}/console/stream`);
+export const screenStreamURL = (projectId: string, vmId: string) => streamURL(`${vmPath(projectId, vmId)}/vnc`);
 export const containerConsoleURL = (projectId: string, id: string) => streamURL(`${containerPath(projectId, id)}/console/stream`);
 
 // The API closes a console session with this code when another session takes the console over.

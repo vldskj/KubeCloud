@@ -59,3 +59,6 @@ spec:
               value: 10.244.0.0/16,10.96.0.0/12,10.16.0.0/16,100.64.0.0/16,172.31.50.0/24
             - name: FJORD_VM_DNS_SERVERS
               value: 172.31.0.2
+            # The kvirt volumes are on one NFS server, so one big upload could fill the disk every VM writes to.
+            - name: FJORD_IMAGE_UPLOAD_MAX_BYTES
+              value: "21474836480" # 20 GiB

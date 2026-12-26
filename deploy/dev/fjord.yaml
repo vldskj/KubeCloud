@@ -64,7 +64,8 @@ rules:
 ---
 # Rights the API needs only in the VM namespace: egress gateways (FJORD_EGRESS_MODE=node) and load balancers
 # are Deployments there, a load balancer's config is a ConfigMap, and a running VM's security groups and a load
-# balancer's new config are announced through a pod annotation.
+# balancer's new config are announced through a pod annotation. VM screens and upload tokens are only needed
+# here too.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -80,6 +81,18 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "create", "update", "patch", "delete"]
+  # A VM's screen, which KubeVirt serves to a GET like its own edit role allows.
+  - apiGroups: ["subresources.kubevirt.io"]
+    resources: ["virtualmachineinstances/vnc"]
+    verbs: ["get"]
+  # An uploaded image's file goes to CDI's upload proxy with a token CDI hands out for the cache volume.
+  - apiGroups: ["upload.cdi.kubevirt.io"]
+    resources: ["uploadtokenrequests"]
+    verbs: ["create"]
+  # What cloud-init sets up in a VM, its password included. The API cannot read it back; it goes with the VM.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -119,6 +132,32 @@ rules:
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["get", "create"]
+---
+# The CA CDI signs its upload proxy's certificate with, to check whom uploaded image files go to.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: fjord-api-upload-proxy-ca
+  namespace: cdi
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["cdi-uploadproxy-signer-bundle"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fjord-api-upload-proxy-ca
+  namespace: cdi
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: fjord-api-upload-proxy-ca
+subjects:
+  - kind: ServiceAccount
+    name: fjord-api
+    namespace: fjord-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -347,6 +386,12 @@ spec:
           ports:
             - name: http
               containerPort: 80
+            - name: https
+              containerPort: 443
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/nginx/tls
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /
@@ -356,6 +401,12 @@ spec:
             requests:
               cpu: 20m
               memory: 32Mi
+      volumes:
+        # Without this Secret (type kubernetes.io/tls) the console is served over HTTP only.
+        - name: tls
+          secret:
+            secretName: fjord-web-tls
+            optional: true
 ---
 apiVersion: v1
 kind: Service
@@ -371,3 +422,8 @@ spec:
       port: 80
       targetPort: http
       nodePort: 30080
+    # Refuses connections while there is no certificate.
+    - name: https
+      port: 443
+      targetPort: https
+      nodePort: 30443

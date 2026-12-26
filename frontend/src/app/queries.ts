@@ -88,7 +88,7 @@ export function useImages(projectId: string) {
     queryFn: () => api.images(projectId),
     enabled: projectId !== "",
     refetchInterval: (query) =>
-      (query.state.data ?? []).some((image: Image) => image.status === "Importing") ? BUSY_REFRESH_MS : false,
+      (query.state.data ?? []).some((image: Image) => (image.status === "Importing" || image.status === "Uploading")) ? BUSY_REFRESH_MS : false,
   });
 }
 

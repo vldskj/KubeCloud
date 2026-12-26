@@ -140,7 +140,8 @@ WHERE load_balancer_id = ANY($1) ORDER BY load_balancer_id, port`, ids)
 	targets, err := queryAll(ctx, q, scanLoadBalancerTarget, `
 SELECT t.load_balancer_id, t.port, t.vm_id, t.vm_name, t.container_id, t.container_name, t.private_ip, s.id, s.cidr, s.gateway, s.type,
   ARRAY(SELECT private_ip FROM load_balancers WHERE subnet_id = s.id UNION ALL SELECT private_ip FROM containers WHERE subnet_id = s.id
-    UNION ALL SELECT private_ip FROM vpc_dns WHERE subnet_id = s.id)
+    UNION ALL SELECT private_ip FROM vpc_dns WHERE subnet_id = s.id
+    UNION ALL SELECT private_ip FROM kubernetes_clusters WHERE subnet_id = s.id)
 FROM (
   SELECT t.load_balancer_id, t.port, v.id AS vm_id, v.name AS vm_name, '' AS container_id, '' AS container_name, '' AS private_ip, v.subnet_id
   FROM load_balancer_targets t JOIN virtual_machines v ON v.id = t.vm_id
@@ -244,9 +245,11 @@ func (p *Postgres) CreateLoadBalancer(ctx context.Context, projectID, subnetID, 
 	if tag.RowsAffected() == 0 {
 		return domain.LoadBalancer{}, ErrNotFound
 	}
-	// CreateContainer locks the subnet too, so no container takes the address after this.
+	// CreateContainer and CreateKubernetesCluster lock the subnet too, so neither takes the address after this.
 	var taken bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM containers WHERE subnet_id = $1 AND private_ip = $2)`, subnetID, privateIP).Scan(&taken); err != nil {
+	if err := tx.QueryRow(ctx, `
+SELECT EXISTS (SELECT 1 FROM containers WHERE subnet_id = $1 AND private_ip = $2)
+  OR EXISTS (SELECT 1 FROM kubernetes_clusters WHERE subnet_id = $1 AND private_ip = $2)`, subnetID, privateIP).Scan(&taken); err != nil {
 		return domain.LoadBalancer{}, err
 	}
 	if taken {
