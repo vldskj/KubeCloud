@@ -188,11 +188,15 @@ func (s loadBalancerRoutes) remove(ctx context.Context, lb domain.LoadBalancer) 
 	return s.store.DeleteLoadBalancer(ctx, lb.ProjectID, lb.ID)
 }
 
-// markedDeleting says whether a load balancer's record says it is being deleted, reading it on a context of its own.
+// markedDeleting says whether a load balancer's record says it is being deleted, or is gone already, reading it on a
+// context of its own.
 func (s loadBalancerRoutes) markedDeleting(lb domain.LoadBalancer) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), changeTimeout)
 	defer cancel()
 	current, err := s.store.GetLoadBalancer(ctx, lb.ProjectID, lb.ID)
+	if errors.Is(err, storepkg.ErrNotFound) {
+		return true
+	}
 	return err == nil && current.Status == domain.LoadBalancerDeleting
 }
 

@@ -209,7 +209,7 @@ func (s *fakeCatalogStore) DeleteLoadBalancer(_ context.Context, projectID, id s
 	if len(s.loadBalancers) == n {
 		return storepkg.ErrNotFound
 	}
-	return nil
+	return s.deleteLBErr
 }
 
 func (s *fakeCatalogStore) RemoveLoadBalancerTarget(_ context.Context, projectID, vmID string) error {
@@ -488,6 +488,14 @@ func TestLoadBalancerLeavesASlowClusterToTheLoop(t *testing.T) {
 	f.wantCalls("delete web")
 	f.sync.round(context.Background())
 	f.wantCalls("delete web")
+	f.expect("GET", "/load-balancers/lb-web", "", 404, "LOAD_BALANCER_NOT_FOUND")
+}
+
+// A delete whose last step was done but answered too late is not an error.
+func TestLoadBalancerDeleteAnsweredTooLate(t *testing.T) {
+	f := newLBFixture(t, nil).withWeb()
+	f.store.deleteLBErr = fmt.Errorf("delete: %w", context.DeadlineExceeded)
+	f.expect("DELETE", "/load-balancers/lb-web", "", 202, "")
 	f.expect("GET", "/load-balancers/lb-web", "", 404, "LOAD_BALANCER_NOT_FOUND")
 }
 
