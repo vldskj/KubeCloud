@@ -80,7 +80,7 @@ async function register(request: APIRequestContext, name: string, file: Buffer) 
       format: "disk",
       fileName: `${name}.img`,
       fileBytes: file.length,
-      header: file.subarray(0, 32).toString("base64"),
+      header: file.subarray(0, 512).toString("base64"),
     },
   });
   expect(response.status()).toBe(201);
