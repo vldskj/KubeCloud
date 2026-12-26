@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -97,7 +98,8 @@ func TestISOInstallWithUEFIState(t *testing.T) {
 	deleted := false
 	t.Cleanup(func() {
 		if !deleted {
-			e.deleteVM(t, project, vmID)
+			e.deleteUntilGone(t, "/projects/"+project+"/vms/"+vmID)
+			e.endLauncher(t, vmID)
 		}
 	})
 	if vm.Data.Firmware != "efi" || !vm.Data.InstallISOAttached {
@@ -114,10 +116,31 @@ func TestISOInstallWithUEFIState(t *testing.T) {
 		t.Fatalf("install ISO CD-ROM: %v", err)
 	}
 
-	e.deleteVM(t, project, vmID)
+	// A Windows VM gets an hour to shut down, and the Alpine installer does not answer the ACPI power button.
+	// KubeVirt keeps that hour even for an instance deleted at once, so its pod is ended here instead.
+	e.deleteUntilGone(t, "/projects/"+project+"/vms/"+vmID)
 	deleted = true
+	e.endLauncher(t, vmID)
 	eventually(t, 3*time.Minute, "the VM's state volume and CD-ROM to go", func() (bool, string) {
 		left := append(e.claimsNamed(t, statePrefix), e.claimsNamed(t, vmID+"-cdrom-")...)
 		return len(left) == 0, fmt.Sprint(left)
 	})
+}
+
+// endLauncher deletes the pod a VM runs in without waiting for its guest to shut down.
+func (e *env) endLauncher(t *testing.T, vmID string) {
+	t.Helper()
+	pods := e.kube.Resource(schema.GroupVersionResource{Version: "v1", Resource: "pods"}).Namespace(vmNamespace)
+	list, err := pods.List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list pods: %v", err)
+	}
+	zero := int64(0)
+	for _, pod := range list.Items {
+		if strings.HasPrefix(pod.GetName(), "virt-launcher-"+vmID+"-") {
+			if err := pods.Delete(context.Background(), pod.GetName(), metav1.DeleteOptions{GracePeriodSeconds: &zero}); err != nil && !apierrors.IsNotFound(err) {
+				t.Fatalf("end %s: %v", pod.GetName(), err)
+			}
+		}
+	}
 }
