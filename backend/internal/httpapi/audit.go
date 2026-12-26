@@ -70,6 +70,8 @@ func (a *accounts) audited(w http.ResponseWriter, r *http.Request, user domain.U
 	made, code := answer.read()
 	if entry.TargetID == "" {
 		entry.TargetID = made
+	} else if answer.status == http.StatusCreated && made != "" {
+		entry.TargetID += "/" + made // a subnet in its VPC
 	}
 	ending, cancel := context.WithTimeout(ctx, auditTimeout)
 	defer cancel()
@@ -127,15 +129,17 @@ func (a *accounts) auditEntry(r *http.Request) (domain.AuditEntry, bool) {
 			continue
 		}
 		entry := domain.AuditEntry{Action: r.Method + " " + strings.TrimSuffix(found.RoutePattern(), "/")}
+		var ids []string
 		for i, key := range found.URLParams.Keys {
 			switch key {
 			case "*":
 			case "projectID":
 				entry.ProjectID = auditID(found.URLParams.Values[i])
 			default:
-				entry.TargetID = auditID(found.URLParams.Values[i])
+				ids = append(ids, auditID(found.URLParams.Values[i]))
 			}
 		}
+		entry.TargetID = strings.Join(ids, "/") // the CD-ROM 0 is of a VM
 		return entry, true
 	}
 	return domain.AuditEntry{}, false
