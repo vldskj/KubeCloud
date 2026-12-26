@@ -233,9 +233,23 @@ func main() {
 // terminationGracePeriodSeconds in deploy/dev/fjord.yaml leaves room for it.
 const drainTimeout = 75 * time.Second
 
-// serve answers on listener until ctx ends, then stops taking requests and lets those under way finish, for at
-// most drain: a change cut off by a restart would leave its record and the cluster apart.
+// serve answers on listener until ctx ends, then stops taking requests and lets the changes under way finish, for
+// at most drain: a change cut off by a restart would leave its record and the cluster apart. Reads end at once, as a
+// followed container log or a console would otherwise hold the restart up for the whole drain.
 func serve(ctx context.Context, server *http.Server, listener net.Listener, drain time.Duration) error {
+	reads, endReads := context.WithCancel(context.Background())
+	defer endReads()
+	handler := server.Handler
+	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+			readCtx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			stop := context.AfterFunc(reads, cancel)
+			defer stop()
+			r = r.WithContext(readCtx)
+		}
+		handler.ServeHTTP(w, r)
+	})
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
 	select {
@@ -243,7 +257,8 @@ func serve(ctx context.Context, server *http.Server, listener net.Listener, drai
 		return err
 	case <-ctx.Done():
 	}
-	log.Printf("stopping: letting requests under way finish")
+	log.Printf("stopping: ending reads, letting changes under way finish")
+	endReads()
 	draining, cancel := context.WithTimeout(context.Background(), drain)
 	defer cancel()
 	if err := server.Shutdown(draining); err != nil {
