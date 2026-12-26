@@ -64,8 +64,9 @@ func TestEveryChangeIsAudited(t *testing.T) {
 	for _, router := range []http.Handler{api, newAccounts(api, newFakeAccounts(t), AccountOptions{Cost: 4}).own} {
 		_ = chi.Walk(router.(chi.Routes), func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
 			route = strings.TrimSuffix(route, "/")
-			console := method == "GET" && strings.HasSuffix(route, "/console/stream")
-			if route == "/api/v1/auth/login" || method == "GET" && !console {
+			// These read, but let somebody in.
+			lets := strings.HasSuffix(route, "/console/stream") || strings.HasSuffix(route, "/vnc") || strings.HasSuffix(route, "/kubeconfig")
+			if route == "/api/v1/auth/login" || method == "GET" && !lets {
 				return nil
 			}
 			a, audit := newAuditTest(t, api)
@@ -97,14 +98,15 @@ func TestAuditEntries(t *testing.T) {
 		user, method, path string
 		want               *domain.AuditEntry
 	}{
-		"created":        {"member", "POST", "/api/v1/projects/mine/vms?password=hunter2", &domain.AuditEntry{UserID: "member", ProjectID: "mine", Action: "POST " + vms, TargetID: "mine-web", Status: 201}},
-		"failed":         {"member", "DELETE", "/api/v1/projects/mine/vms/v1", &domain.AuditEntry{UserID: "member", ProjectID: "mine", Action: "DELETE " + vms + "/{vmID}", TargetID: "v1", Status: 409, ErrorCode: "BUSY"}},
-		"refused change": {"outsider", "DELETE", "/api/v1/projects/mine/vms/v1", &domain.AuditEntry{UserID: "outsider", ProjectID: "mine", Action: "DELETE " + vms + "/{vmID}", TargetID: "v1", Status: 404, ErrorCode: "PROJECT_NOT_FOUND"}},
-		"refused read":   {"outsider", "GET", "/api/v1/projects/mine/vms", &domain.AuditEntry{UserID: "outsider", ProjectID: "mine", Action: "GET " + vms, Status: 404, ErrorCode: "PROJECT_NOT_FOUND"}},
-		"admin only":     {"member", "GET", "/api/v1/admin/users", &domain.AuditEntry{UserID: "member", Action: "GET /api/v1/admin/users", Status: 403, ErrorCode: "ADMIN_REQUIRED"}},
-		"read":           {"member", "GET", "/api/v1/projects/mine/vms", nil},
-		"nobody":         {"", "DELETE", "/api/v1/projects/mine/vms/v1", nil},
-		"no such route":  {"member", "POST", "/api/v1/projects/mine/secret-text", nil},
+		"created":         {"member", "POST", "/api/v1/projects/mine/vms?password=hunter2", &domain.AuditEntry{UserID: "member", ProjectID: "mine", Action: "POST " + vms, TargetID: "mine-web", Status: 201}},
+		"failed":          {"member", "DELETE", "/api/v1/projects/mine/vms/v1", &domain.AuditEntry{UserID: "member", ProjectID: "mine", Action: "DELETE " + vms + "/{vmID}", TargetID: "v1", Status: 409, ErrorCode: "BUSY"}},
+		"refused change":  {"outsider", "DELETE", "/api/v1/projects/mine/vms/v1", &domain.AuditEntry{UserID: "outsider", ProjectID: "mine", Action: "DELETE " + vms + "/{vmID}", TargetID: "v1", Status: 404, ErrorCode: "PROJECT_NOT_FOUND"}},
+		"refused read":    {"outsider", "GET", "/api/v1/projects/mine/vms", &domain.AuditEntry{UserID: "outsider", ProjectID: "mine", Action: "GET " + vms, Status: 404, ErrorCode: "PROJECT_NOT_FOUND"}},
+		"admin only":      {"member", "GET", "/api/v1/admin/users", &domain.AuditEntry{UserID: "member", Action: "GET /api/v1/admin/users", Status: 403, ErrorCode: "ADMIN_REQUIRED"}},
+		"read":            {"member", "GET", "/api/v1/projects/mine/vms", nil},
+		"nobody":          {"", "DELETE", "/api/v1/projects/mine/vms/v1", nil},
+		"no such route":   {"member", "POST", "/api/v1/projects/mine/secret-text", nil},
+		"long and broken": {"member", "DELETE", "/api/v1/projects/mine/vms/%00%FF" + strings.Repeat("a", 5000), &domain.AuditEntry{UserID: "member", ProjectID: "mine", Action: "DELETE " + vms + "/{vmID}", TargetID: strings.Repeat("a", 200), Status: 409, ErrorCode: "BUSY"}},
 	} {
 		a.send(c.user, c.method, c.path, `{"password":"hunter2"}`)
 		got := audit.take()

@@ -31,8 +31,8 @@ const (
 	auditMaxAnswer = 64 << 10
 )
 
-// audited serves a request of somebody logged in and writes it to the audit log when it is a change, a console, or
-// something they may not read. A log that cannot be written does not stop the request.
+// audited serves a request of somebody logged in and writes it to the audit log when it is a change, lets them in
+// somewhere, or is something they may not read. A log that cannot be written does not stop the request.
 func (a *accounts) audited(w http.ResponseWriter, r *http.Request, user domain.User, serve http.HandlerFunc) {
 	if a.options.Audit == nil {
 		serve(w, r)
@@ -47,7 +47,7 @@ func (a *accounts) audited(w http.ResponseWriter, r *http.Request, user domain.U
 	answer := &auditedWriter{ResponseWriter: w}
 	// Without the request's end: the result counts also when the browser is gone.
 	ctx := context.WithoutCancel(r.Context())
-	if readsOnly(r) && !strings.HasSuffix(entry.Action, "/console/stream") {
+	if readsOnly(r) && !letsIn(entry.Action) {
 		serve(answer, r)
 		_, entry.ErrorCode = answer.read()
 		if entry.ErrorCode == "ADMIN_REQUIRED" || entry.ErrorCode == "PROJECT_NOT_FOUND" {
@@ -131,14 +131,31 @@ func (a *accounts) auditEntry(r *http.Request) (domain.AuditEntry, bool) {
 			switch key {
 			case "*":
 			case "projectID":
-				entry.ProjectID = found.URLParams.Values[i]
+				entry.ProjectID = auditID(found.URLParams.Values[i])
 			default:
-				entry.TargetID = found.URLParams.Values[i]
+				entry.TargetID = auditID(found.URLParams.Values[i])
 			}
 		}
 		return entry, true
 	}
 	return domain.AuditEntry{}, false
+}
+
+// letsIn says whether a request that only reads opens a machine or a cluster to who asks. TestEveryChangeIsAudited
+// has the list too.
+func letsIn(action string) bool {
+	for _, end := range []string{"/console/stream", "/vnc", "/kubeconfig"} {
+		if strings.HasSuffix(action, end) {
+			return true
+		}
+	}
+	return false
+}
+
+// auditID is an ID from a path as the database can take it. Anybody logged in can write anything there.
+func auditID(id string) string {
+	id = strings.ReplaceAll(strings.ToValidUTF8(id, ""), "\x00", "")
+	return id[:min(len(id), 200)]
 }
 
 func readsOnly(r *http.Request) bool {
