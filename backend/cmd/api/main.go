@@ -2,8 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/vldskj/fjord-cloud/backend/internal/config"
@@ -211,10 +217,42 @@ func main() {
 		Handler: httpapi.WithAccounts(handler, db, accountOptions),
 	}
 
+	listener, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		log.Fatalf("listen on %s: %v", cfg.Addr, err)
+	}
+	stopping, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
 	log.Printf("fjord api listening on %s", cfg.Addr)
-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := serve(stopping, server, listener, drainTimeout); err != nil {
 		log.Fatalf("api server failed: %v", err)
 	}
+}
+
+// drainTimeout is how long changes under way get to finish when the pod is told to stop. The pod's
+// terminationGracePeriodSeconds in deploy/dev/fjord.yaml leaves room for it.
+const drainTimeout = 75 * time.Second
+
+// serve answers on listener until ctx ends, then stops taking requests and lets those under way finish, for at
+// most drain: a change cut off by a restart would leave its record and the cluster apart.
+func serve(ctx context.Context, server *http.Server, listener net.Listener, drain time.Duration) error {
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	select {
+	case err := <-served:
+		return err
+	case <-ctx.Done():
+	}
+	log.Printf("stopping: letting requests under way finish")
+	draining, cancel := context.WithTimeout(context.Background(), drain)
+	defer cancel()
+	if err := server.Shutdown(draining); err != nil {
+		return fmt.Errorf("finish requests under way: %w", err)
+	}
+	if err := <-served; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
 
 // securityGroupsToSync lists the users' groups and the load balancers' own. The sync deletes every group it is

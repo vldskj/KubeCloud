@@ -277,6 +277,8 @@ spec:
         app.kubernetes.io/name: fjord-api
     spec:
       serviceAccountName: fjord-api
+      # Changes under way get 75 seconds to finish on a restart (drainTimeout in cmd/api).
+      terminationGracePeriodSeconds: 90
       containers:
         - name: api
           image: localhost/fjord-api:dev

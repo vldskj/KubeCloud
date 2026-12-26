@@ -169,4 +169,9 @@ func TestStopVirtualMachineNowAsksKubeVirtForNoGracePeriod(t *testing.T) {
 	if err := applier.StopVirtualMachineNow(context.Background(), "fjord-vms", "platform-win-01"); !errors.Is(err, ErrVirtualMachineNotRunning) {
 		t.Fatalf("KubeVirt's 409 should mean not running, got %v", err)
 	}
+
+	status = http.StatusInternalServerError
+	if err := applier.StopVirtualMachineNow(context.Background(), "fjord-vms", "platform-win-01"); err == nil || errors.Is(err, ErrVirtualMachineNotRunning) {
+		t.Fatalf("KubeVirt's 500 should come back as an error of its own, got %v", err)
+	}
 }

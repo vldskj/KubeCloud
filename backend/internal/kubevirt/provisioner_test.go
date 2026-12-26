@@ -135,6 +135,7 @@ func (a *recordingApplier) ListSecurityGroups(context.Context) ([]string, error)
 
 func (a *recordingApplier) SetVirtualMachineRunStrategy(_ context.Context, _ string, _ string, runStrategy string) error {
 	a.runStrategies = append(a.runStrategies, runStrategy)
+	a.calls = append(a.calls, "run strategy "+runStrategy)
 	return nil
 }
 
@@ -345,8 +346,8 @@ func TestProvisionerForceStopsVirtualMachine(t *testing.T) {
 		t.Fatalf("force stop: %v", err)
 	}
 	// Halted first, so the VM does not start again once its instance is gone.
-	if len(applier.runStrategies) != 1 || applier.runStrategies[0] != "Halted" || len(applier.stoppedNow) != 1 {
-		t.Fatalf("expected Halted then a stop with no grace, got %v %v", applier.runStrategies, applier.stoppedNow)
+	if want := []string{"run strategy Halted", "stop now platform-win-01"}; fmt.Sprint(applier.calls) != fmt.Sprint(want) {
+		t.Fatalf("expected Halted then a stop with no grace, got %v", applier.calls)
 	}
 
 	// An instance already gone is what a force stop wants.

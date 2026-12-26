@@ -7,14 +7,15 @@ import (
 	"time"
 )
 
-// changeRequestTimeout bounds a change once its client has left: longer than any wait a change makes on the
-// cluster, as the Kubernetes worker image's 20 minutes.
+// changeRequestTimeout bounds a change, client or not. A change waits on the cluster for well under a minute
+// (changeTimeout, subnetUnusedTimeout); the bound only keeps one that hangs from running for ever.
 const changeRequestTimeout = 30 * time.Minute
 
 // finishChanges runs every change on a context the client's leaving does not cancel. A change records in the
 // database and makes in the cluster in turn; cut off between the two, the record and the cluster part, as a VM
 // left Provisioning with only its root disk. Reads end with the client, and so does an upload's stream, which is
-// only what the client sends.
+// only what the client sends. A change waiting for a lock now waits on after its client has gone, and runs when it
+// gets the lock. The account routes, all single database writes, are outside this router.
 func finishChanges(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions ||
