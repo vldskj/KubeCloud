@@ -291,3 +291,43 @@ func TestUploadKeepsItsProject(t *testing.T) {
 		}
 	}
 }
+
+// A change goes on after its client has left, and its project cannot be deleted until it has ended.
+func TestChangeOfAGoneClientKeepsItsProject(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	provisioner := &recordingProvisioner{onCreate: func() { close(entered); <-release }}
+	a := newAccountTest(t, NewRouterWithProvisioner("test", &fakeCatalogStore{}, provisioner), AccountOptions{})
+	left := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		go func() { <-r.Context().Done(); close(left) }()
+		a.api.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const body = `{"name":"data","sizeGiB":1}`
+	fmt.Fprintf(conn, "POST /api/v1/projects/mine/volumes HTTP/1.1\r\nHost: x\r\nCookie: %s=token-member\r\nContent-Length: %d\r\n\r\n%s", sessionCookie, len(body), body)
+	wait := func(what string, c chan struct{}) {
+		t.Helper()
+		select {
+		case <-c:
+		case <-time.After(5 * time.Second):
+			t.Fatal(what)
+		}
+	}
+	wait("the volume is not being made", entered)
+	conn.Close()
+	wait("the server did not see the client leave", left)
+	const project = "/api/v1/admin/projects/mine"
+	a.want(a.send("root", "DELETE", project, ""), 409, "PROJECT_BUSY")
+	close(release)
+	for range 200 {
+		if w := a.send("root", "DELETE", project, ""); !strings.Contains(w.Body.String(), "PROJECT_BUSY") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Error("the project stays busy after the change")
+}
