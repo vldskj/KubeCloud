@@ -63,6 +63,8 @@ type AccountOptions struct {
 	Now     func() time.Time
 	// Cost is bcrypt's; 0 is 12. Tests take less.
 	Cost int
+	// Audit keeps who did what. Without it nothing is kept.
+	Audit AuditStore
 }
 
 type accounts struct {
@@ -83,6 +85,10 @@ type accounts struct {
 // WithAccounts puts login and permissions in front of api. A route api gains is open to members when it is under
 // /api/v1/projects/{projectID}/ and otherwise only to admins, until it is let through here.
 func WithAccounts(api http.Handler, store AccountStore, options AccountOptions) http.Handler {
+	return cors.Handler(devCORS)(ownPagesForChanges(http.HandlerFunc(newAccounts(api, store, options).serve)))
+}
+
+func newAccounts(api http.Handler, store AccountStore, options AccountOptions) *accounts {
 	if options.Recheck == 0 {
 		options.Recheck = time.Minute
 	}
@@ -110,7 +116,7 @@ func WithAccounts(api http.Handler, store AccountStore, options AccountOptions) 
 	router.Get("/api/v1/projects", a.projects)
 	a.registerAdmin(router)
 	a.own = router
-	return cors.Handler(devCORS)(ownPagesForChanges(http.HandlerFunc(a.serve)))
+	return a
 }
 
 // ownPagesForChanges refuses changes asked for by a page of another site.
@@ -150,7 +156,7 @@ func (a *accounts) serve(w http.ResponseWriter, r *http.Request) {
 		a.api.ServeHTTP(w, r)
 		return
 	case p == "/api/v1/auth/login":
-		a.own.ServeHTTP(w, r)
+		a.auditLogin(w, r, a.own.ServeHTTP)
 		return
 	}
 
@@ -164,6 +170,12 @@ func (a *accounts) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r = r.WithContext(context.WithValue(r.Context(), accountKey{}, account))
+	a.audited(w, r, account.user, func(w http.ResponseWriter, r *http.Request) { a.serveUser(w, r, account) })
+}
+
+// serveUser serves what somebody logged in asks for, if they may have it.
+func (a *accounts) serveUser(w http.ResponseWriter, r *http.Request, account currentAccount) {
+	p := r.URL.Path
 	if under(p, "/api/v1/auth") {
 		a.own.ServeHTTP(w, r)
 		return

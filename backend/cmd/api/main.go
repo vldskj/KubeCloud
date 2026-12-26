@@ -193,9 +193,17 @@ func main() {
 		log.Printf("kubevirt provisioning enabled: namespace=%s storageClass=%s", cfg.KubeVirtNamespace, cfg.KubeVirtStorageClassName)
 	}
 
+	go func() {
+		for ; ; time.Sleep(24 * time.Hour) {
+			if err := db.DeleteOldAudit(context.Background(), time.Now().AddDate(-1, 0, 0)); err != nil {
+				log.Printf("delete old audit log: %v", err)
+			}
+		}
+	}()
+
 	server := &http.Server{
 		Addr:    cfg.Addr,
-		Handler: httpapi.WithAccounts(handler, db, httpapi.AccountOptions{SecureCookie: cfg.CookieSecure}),
+		Handler: httpapi.WithAccounts(handler, db, httpapi.AccountOptions{SecureCookie: cfg.CookieSecure, Audit: db}),
 	}
 
 	log.Printf("fjord api listening on %s", cfg.Addr)

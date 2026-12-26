@@ -230,7 +230,8 @@ kubectl apply -k deploy/kvirt
 ```
 
 A starting API changes the database schema, and an older image may not run on the new one. The API therefore
-starts only after a backup is written to the volume `fjord-postgres-backup`; there is a daily one too. Postgres
+starts only after a backup is written to the volume `fjord-postgres-backup`; there is a daily one too. Only
+the daily one has what is in the audit log. Postgres
 and the namespaces are not part of `deploy/kvirt`. The API reads the database password from the Secret
 `fjord-postgres`, which is only in the cluster.
 
