@@ -265,6 +265,14 @@ account again with the first one:
 kubectl -n fjord-system delete secret fjord-bootstrap-admin fjord-e2e-admin
 ```
 
+### Changes that outlive their request
+
+Every request but a read and an upload's stream runs to its end after the browser has gone, for at most 30 minutes
+(`backend/internal/httpapi/finish_changes.go`): a VM, volume or snapshot half made would otherwise stay in the
+database without its cluster side. So a change that was waiting for a lock, as on a VPC, still runs when it gets the
+lock, though the person who asked has left. On a restart or a rollout the API takes no new requests and gives those
+under way 75 seconds (`drainTimeout` in `backend/cmd/api`); the pod's `terminationGracePeriodSeconds` is 90.
+
 ### When no admin can log in
 
 Another admin resets a password in the console. When there is none, set one in the database; this logs the user out
