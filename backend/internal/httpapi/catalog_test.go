@@ -15,6 +15,7 @@ import (
 )
 
 type fakeCatalogStore struct {
+	deleteLBErr     error          // what DeleteLoadBalancer returns after deleting, as an answer that came too late
 	lastDisk        map[string]int // per volume, the newest disk a revert made
 	projects        []domain.Project
 	machineTypes    []domain.MachineType

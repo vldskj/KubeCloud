@@ -206,6 +206,7 @@ func (p *recordingNetworkProvisioner) ReleaseSubnetIP(_ context.Context, _ strin
 
 // fakeContainerCluster keeps pods. One that is deleted goes on terminating until the test calls gone.
 type fakeContainerCluster struct {
+	failWith    error // what a failNext call returns; nil is a plain error
 	mu          sync.Mutex
 	pods        map[string]*domain.ContainerPod
 	calls       []string       // changes of pods and addresses, in order
@@ -220,6 +221,9 @@ func (f *fakeContainerCluster) call(call string) error {
 	for prefix, n := range f.fail {
 		if n != 0 && strings.HasPrefix(call, prefix) {
 			f.fail[prefix]--
+			if f.failWith != nil {
+				return f.failWith
+			}
 			return errors.New("no")
 		}
 	}
@@ -463,6 +467,22 @@ func TestCreateContainerRollsBack(t *testing.T) {
 	f := newContainerFixture(t)
 	f.reader.usedErr = errors.New("no")
 	f.expect("POST", "/containers", apiBody, 502, "CONTAINER_PROVISION_FAILED")
+}
+
+// A cluster that is only slow does not fail the create: the container is recorded and its address reserved, and the
+// sync loop makes its pod.
+func TestCreateContainerLeavesASlowClusterToTheLoop(t *testing.T) {
+	f := newContainerFixture(t)
+	f.cluster.failWith = fmt.Errorf("create pod: %w", context.DeadlineExceeded)
+	f.cluster.failNext("create", 1)
+	f.expect("POST", "/containers", apiBody, 201, "")
+	f.settle()
+	if left := f.store.containersWhere(func(c domain.Container) bool { return !c.Deleting }); len(left) != 1 {
+		t.Fatalf("expected the container to stay, got %+v", left)
+	}
+	if calls := strings.Join(f.takeCalls(), ","); !strings.Contains(calls, "create api nginx:1.27") || strings.Contains(calls, "release ") {
+		t.Fatalf("expected the loop to make the pod and keep the address, got %s", calls)
+	}
 }
 
 func TestContainerStopAndStart(t *testing.T) {

@@ -188,6 +188,18 @@ func (s loadBalancerRoutes) remove(ctx context.Context, lb domain.LoadBalancer) 
 	return s.store.DeleteLoadBalancer(ctx, lb.ProjectID, lb.ID)
 }
 
+// markedDeleting says whether a load balancer's record says it is being deleted, or is gone already, reading it on a
+// context of its own.
+func (s loadBalancerRoutes) markedDeleting(lb domain.LoadBalancer) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), changeTimeout)
+	defer cancel()
+	current, err := s.store.GetLoadBalancer(ctx, lb.ProjectID, lb.ID)
+	if errors.Is(err, storepkg.ErrNotFound) {
+		return true
+	}
+	return err == nil && current.Status == domain.LoadBalancerDeleting
+}
+
 // cutOff stops all traffic of a load balancer that is being deleted by taking the rules out of its security
 // group. The network enforces that, so it also holds for a pod whose kubelet no longer answers.
 func (s loadBalancerRoutes) cutOff(ctx context.Context, lb domain.LoadBalancer) error {
@@ -411,7 +423,11 @@ func (s loadBalancerRoutes) createLocked(r *http.Request, request createLoadBala
 	if err != nil {
 		return none, loadBalancerError("create load balancer", err)
 	}
-	if err := s.apply(ctx, lb, false); err != nil {
+	if err := s.apply(ctx, lb, false); errors.Is(err, context.DeadlineExceeded) {
+		// Only slow: the sync loop writes a load balancer that differs from what was last written.
+		log.Printf("apply new load balancer %s: %v; the sync loop goes on", lb.ID, err)
+		return lb, nil
+	} else if err != nil {
 		log.Printf("apply new load balancer %s: %v", lb.ID, err)
 		// The change may have used up its time.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), changeTimeout)
@@ -548,7 +564,12 @@ func (s loadBalancerRoutes) delete(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := changeContext(r)
 	defer cancel()
-	if err := s.remove(ctx, lb); err != nil {
+	if err := s.remove(ctx, lb); errors.Is(err, context.DeadlineExceeded) && s.markedDeleting(lb) {
+		// Only slow: the sync loop finishes deleting one that is marked for it.
+		log.Printf("delete load balancer %s: %v; the sync loop goes on", lb.ID, err)
+		w.WriteHeader(http.StatusAccepted)
+		return
+	} else if err != nil {
 		log.Printf("delete load balancer %s: %v", lb.ID, err)
 		errLoadBalancerDelete.write(w)
 		return
