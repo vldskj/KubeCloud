@@ -262,6 +262,12 @@ func (s containerRoutes) createLocked(r *http.Request, request domain.ContainerI
 	err = s.provisioner.ReserveSubnetIP(ctx, network.OVNVPCName, subnet, c.PrivateIP)
 	if err == nil {
 		_, err = s.sync.advance(ctx, c)
+		if errors.Is(err, context.DeadlineExceeded) {
+			// Only slow: the address is reserved, and the sync loop makes the pod of a container recorded without one.
+			log.Printf("start new container %s: %v; the sync loop goes on", c.ID, err)
+			s.sync.follow(c)
+			return c, nil
+		}
 	}
 	if err != nil {
 		log.Printf("start new container %s: %v", c.ID, err)

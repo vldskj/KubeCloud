@@ -329,6 +329,17 @@ func (f lbFixture) wantCalls(want ...string) {
 }
 
 // failCalls makes the numbered load balancer calls from now on fail, counting from 1.
+// timeOutCalls is failCalls with the error of a change that used up its time.
+func (f lbFixture) timeOutCalls(numbers ...int) {
+	n := 0
+	f.provisioner.onLoadBalancer = func(string) error {
+		if n++; slices.Contains(numbers, n) {
+			return fmt.Errorf("apply: %w", context.DeadlineExceeded)
+		}
+		return nil
+	}
+}
+
 func (f lbFixture) failCalls(numbers ...int) {
 	n := 0
 	f.provisioner.onLoadBalancer = func(string) error {
@@ -455,6 +466,26 @@ func TestLoadBalancerCreateFailureKeepsWhatCannotBeRemoved(t *testing.T) {
 	}
 	f.wantCalls("apply web 80:vm=10.20.1.5,off=", "delete web")
 	// The loop cleans it up and does not bring it to life.
+	f.sync.round(context.Background())
+	f.wantCalls("delete web")
+	f.expect("GET", "/load-balancers/lb-web", "", 404, "LOAD_BALANCER_NOT_FOUND")
+}
+
+// A cluster that is only slow does not fail the create or the delete: the sync loop finishes either.
+func TestLoadBalancerLeavesASlowClusterToTheLoop(t *testing.T) {
+	f := newLBFixture(t, nil)
+	f.timeOutCalls(1)
+	f.expect("POST", "/load-balancers", webBody, 201, "")
+	f.wantCalls("apply web 80:vm=10.20.1.5,off=")
+	if lb := f.expect("GET", "/load-balancers/lb-web", "", 200, "").(map[string]any); lb["status"] == "Deleting" {
+		t.Fatalf("status %v", lb["status"])
+	}
+	f.sync.round(context.Background())
+	f.wantCalls("apply web 80:vm=10.20.1.5,off=")
+
+	f.timeOutCalls(1)
+	f.expect("DELETE", "/load-balancers/lb-web", "", 202, "")
+	f.wantCalls("delete web")
 	f.sync.round(context.Background())
 	f.wantCalls("delete web")
 	f.expect("GET", "/load-balancers/lb-web", "", 404, "LOAD_BALANCER_NOT_FOUND")
