@@ -508,6 +508,25 @@ func (a *DynamicApplier) RestartVirtualMachine(ctx context.Context, namespace st
 	return err
 }
 
+// StopVirtualMachineNow calls PUT .../virtualmachines/{name}/stop with no grace period. KubeVirt sets the
+// instance's terminationGracePeriodSeconds to 0, and virt-handler, which reads it again while the guest shuts down,
+// then ends the domain without waiting for the guest.
+func (a *DynamicApplier) StopVirtualMachineNow(ctx context.Context, namespace string, name string) error {
+	if a == nil || a.rest == nil {
+		return fmt.Errorf("kubernetes client is not configured")
+	}
+	err := a.rest.Put().
+		AbsPath("/apis/subresources.kubevirt.io/v1/namespaces", namespace, "virtualmachines", name, "stop").
+		SetHeader("Content-Type", "application/json").
+		Body([]byte(`{"gracePeriod":0}`)).
+		Do(ctx).
+		Error()
+	if apierrors.IsConflict(err) {
+		return fmt.Errorf("stop %s/%s now: %w", namespace, name, ErrVirtualMachineNotRunning)
+	}
+	return err
+}
+
 func buildRESTConfig(kubeconfigPath string) (*rest.Config, error) {
 	if kubeconfigPath != "" {
 		return clientcmd.BuildConfigFromFlags("", kubeconfigPath)

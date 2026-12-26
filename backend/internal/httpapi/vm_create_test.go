@@ -13,21 +13,23 @@ import (
 )
 
 type recordingProvisioner struct {
-	plans        []domain.VirtualMachineProvisioningPlan
-	deletedVMs   []domain.VirtualMachine
-	startedVMs   []domain.VirtualMachine
-	stoppedVMs   []domain.VirtualMachine
-	restartedVMs []domain.VirtualMachine
-	createErr    error
-	onCreate     func() // runs before a VM, volume or snapshot is made
-	deleteErr    error  // of volumes and snapshots
-	volumes      volumeCalls
-	snaps        snapshotCalls
-	reverts      revertCalls
-	dnsCalls     []string
-	roots        rootCalls
-	ejected      []string // vmID@cdrom index
-	createCtxErr error    // the state of CreateVirtualMachine's context
+	plans           []domain.VirtualMachineProvisioningPlan
+	deletedVMs      []domain.VirtualMachine
+	startedVMs      []domain.VirtualMachine
+	forceStoppedVMs []domain.VirtualMachine
+	forceStopErr    error
+	stoppedVMs      []domain.VirtualMachine
+	restartedVMs    []domain.VirtualMachine
+	createErr       error
+	onCreate        func() // runs before a VM, volume or snapshot is made
+	deleteErr       error  // of volumes and snapshots
+	volumes         volumeCalls
+	snaps           snapshotCalls
+	reverts         revertCalls
+	dnsCalls        []string
+	roots           rootCalls
+	ejected         []string // vmID@cdrom index
+	createCtxErr    error    // the state of CreateVirtualMachine's context
 }
 
 func (p *recordingProvisioner) creating() {

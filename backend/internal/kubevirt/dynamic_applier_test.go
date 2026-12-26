@@ -3,6 +3,7 @@ package kubevirt
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -134,6 +135,38 @@ func TestRestartVirtualMachineCallsKubeVirtSubresource(t *testing.T) {
 
 	status = http.StatusConflict
 	if err := applier.RestartVirtualMachine(context.Background(), "fjord-vms", "platform-web-01"); !errors.Is(err, ErrVirtualMachineNotRunning) {
+		t.Fatalf("KubeVirt's 409 should mean not running, got %v", err)
+	}
+}
+
+func TestStopVirtualMachineNowAsksKubeVirtForNoGracePeriod(t *testing.T) {
+	var gotMethod, gotPath, gotBody string
+	status := http.StatusAccepted
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotMethod, gotPath, gotBody = r.Method, r.URL.Path, string(body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		if status == http.StatusConflict {
+			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Conflict","code":409}`))
+		}
+	}))
+	defer server.Close()
+
+	applier, err := newDynamicApplierForConfig(&rest.Config{Host: server.URL})
+	if err != nil {
+		t.Fatalf("applier: %v", err)
+	}
+	if err := applier.StopVirtualMachineNow(context.Background(), "fjord-vms", "platform-win-01"); err != nil {
+		t.Fatalf("stop now: %v", err)
+	}
+	want := "/apis/subresources.kubevirt.io/v1/namespaces/fjord-vms/virtualmachines/platform-win-01/stop"
+	if gotMethod != http.MethodPut || gotPath != want || gotBody != `{"gracePeriod":0}` {
+		t.Fatalf("got %s %s %s, want PUT %s {\"gracePeriod\":0}", gotMethod, gotPath, gotBody, want)
+	}
+
+	status = http.StatusConflict
+	if err := applier.StopVirtualMachineNow(context.Background(), "fjord-vms", "platform-win-01"); !errors.Is(err, ErrVirtualMachineNotRunning) {
 		t.Fatalf("KubeVirt's 409 should mean not running, got %v", err)
 	}
 }

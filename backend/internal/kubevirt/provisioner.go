@@ -41,6 +41,9 @@ type Applier interface {
 	SetVirtualMachineRunStrategy(ctx context.Context, namespace string, name string, runStrategy string) error
 	// RestartVirtualMachine reboots a running VM through KubeVirt's restart subresource.
 	RestartVirtualMachine(ctx context.Context, namespace string, name string) error
+	// StopVirtualMachineNow ends a VM's instance without waiting for its guest to shut down, through KubeVirt's
+	// stop subresource. It returns ErrVirtualMachineNotRunning when there is no instance to end.
+	StopVirtualMachineNow(ctx context.Context, namespace string, name string) error
 	// MutateVirtualMachine reads a VirtualMachine, lets mutate edit it, and writes it back when mutate reports
 	// a change, retrying from a fresh read when another writer got there first. It returns
 	// ErrVirtualMachineNotFound when the VM does not exist.
@@ -167,6 +170,21 @@ func (p *Provisioner) RestartVirtualMachine(ctx context.Context, vm domain.Virtu
 		return errors.New("kubevirt applier is not configured")
 	}
 	return p.applier.RestartVirtualMachine(ctx, p.namespace, vm.ID)
+}
+
+// ForceStopVirtualMachine stops a VM without waiting for its guest, as pulling the power: a guest that does not
+// answer the ACPI power button would otherwise keep it Stopping for its whole grace period, an hour for Windows.
+func (p *Provisioner) ForceStopVirtualMachine(ctx context.Context, vm domain.VirtualMachine) error {
+	if p == nil || p.applier == nil {
+		return errors.New("kubevirt applier is not configured")
+	}
+	if err := p.applier.SetVirtualMachineRunStrategy(ctx, p.namespace, vm.ID, "Halted"); err != nil {
+		return err
+	}
+	if err := p.applier.StopVirtualMachineNow(ctx, p.namespace, vm.ID); err != nil && !errors.Is(err, ErrVirtualMachineNotRunning) {
+		return err
+	}
+	return nil
 }
 
 func (p *Provisioner) StopVirtualMachine(ctx context.Context, vm domain.VirtualMachine) error {

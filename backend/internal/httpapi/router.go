@@ -154,6 +154,7 @@ type Provisioner interface {
 	DeleteVirtualMachine(ctx context.Context, vm domain.VirtualMachine) error
 	StartVirtualMachine(ctx context.Context, vm domain.VirtualMachine) error
 	StopVirtualMachine(ctx context.Context, vm domain.VirtualMachine) error
+	ForceStopVirtualMachine(ctx context.Context, vm domain.VirtualMachine) error
 	RestartVirtualMachine(ctx context.Context, vm domain.VirtualMachine) error
 	// SetVirtualMachineDNS makes a VM ask its VPC's DNS server from its next start on, or no longer.
 	SetVirtualMachineDNS(ctx context.Context, vm domain.VirtualMachine, vpcDNS bool) error
@@ -235,6 +236,10 @@ func (noopProvisioner) StartVirtualMachine(context.Context, domain.VirtualMachin
 }
 
 func (noopProvisioner) StopVirtualMachine(context.Context, domain.VirtualMachine) error {
+	return nil
+}
+
+func (noopProvisioner) ForceStopVirtualMachine(context.Context, domain.VirtualMachine) error {
 	return nil
 }
 
@@ -1001,6 +1006,21 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 		}
 		if err := provisioner.StopVirtualMachine(r.Context(), vm); err != nil {
 			writeError(w, http.StatusBadGateway, "VM_STOP_FAILED", "failed to stop virtual machine")
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	})
+
+	// Stops a VM without waiting for its guest, as pulling the power: unsaved data in the guest is lost.
+	router.Post("/api/v1/projects/{projectID}/vms/{vmID}/force-stop", func(w http.ResponseWriter, r *http.Request) {
+		vm, err := store.GetVirtualMachine(r.Context(), chi.URLParam(r, "projectID"), chi.URLParam(r, "vmID"))
+		if err != nil {
+			writeError(w, http.StatusNotFound, "VM_NOT_FOUND", "virtual machine was not found")
+			return
+		}
+		if err := provisioner.ForceStopVirtualMachine(r.Context(), vm); err != nil {
+			log.Printf("force stop %s: %v", vm.ID, err)
+			writeError(w, http.StatusBadGateway, "VM_FORCE_STOP_FAILED", "failed to force stop virtual machine")
 			return
 		}
 		w.WriteHeader(http.StatusAccepted)

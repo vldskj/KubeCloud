@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -10,6 +11,11 @@ import (
 	"github.com/vldskj/fjord-cloud/backend/internal/domain"
 	"github.com/vldskj/fjord-cloud/backend/internal/kubevirt"
 )
+
+func (p *recordingProvisioner) ForceStopVirtualMachine(_ context.Context, vm domain.VirtualMachine) error {
+	p.forceStoppedVMs = append(p.forceStoppedVMs, vm)
+	return p.forceStopErr
+}
 
 func (p *recordingProvisioner) RestartVirtualMachine(_ context.Context, vm domain.VirtualMachine) error {
 	p.restartedVMs = append(p.restartedVMs, vm)
@@ -104,5 +110,29 @@ func TestConsoleCapabilityReportsInUse(t *testing.T) {
 	}
 	if !body.Data.InUse {
 		t.Fatalf("expected inUse, got %s", rec.Body.String())
+	}
+}
+
+func TestForceStopVirtualMachine(t *testing.T) {
+	path := "/api/v1/projects/platform/vms/platform-web-01/force-stop"
+	router, provisioner := opsRouter("Stopping", Dependencies{})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, nil))
+	if rec.Code != http.StatusAccepted || len(provisioner.forceStoppedVMs) != 1 {
+		t.Fatalf("expected 202 and one force stop, got %d %#v", rec.Code, provisioner.forceStoppedVMs)
+	}
+
+	router, provisioner = opsRouter("Running", Dependencies{})
+	provisioner.forceStopErr = errors.New("boom")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, nil))
+	if rec.Code != http.StatusBadGateway || errorCode(t, rec) != "VM_FORCE_STOP_FAILED" {
+		t.Fatalf("expected 502 VM_FORCE_STOP_FAILED, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/projects/platform/vms/nope/force-stop", nil))
+	if rec.Code != http.StatusNotFound || errorCode(t, rec) != "VM_NOT_FOUND" {
+		t.Fatalf("expected 404 VM_NOT_FOUND, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

@@ -2,6 +2,8 @@ package kubevirt
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -25,6 +27,8 @@ type recordingApplier struct {
 	securityGroups   []string // what ListSecurityGroups returns
 	runStrategies    []string
 	restarted        []string
+	stoppedNow       []string
+	stopNowErr       error    // fails StopVirtualMachineNow
 	calls            []string // every Apply, Patch, PatchPods, Delete and DeleteAndWait, in order
 	// vm is the VirtualMachine MutateVirtualMachine edits; nil means the VM does not exist.
 	vm map[string]any
@@ -324,5 +328,34 @@ func TestProvisionerGivesTheFirstBootSecretToItsVM(t *testing.T) {
 	owner := owners[0].(map[string]any)
 	if owner["kind"] != "VirtualMachine" || owner["apiVersion"] != "kubevirt.io/v1" || owner["name"] != "platform-web-01" || owner["uid"] != "vm-uid" {
 		t.Errorf("owner: %v", owner)
+	}
+}
+
+func (a *recordingApplier) StopVirtualMachineNow(_ context.Context, _ string, name string) error {
+	a.calls = append(a.calls, "stop now "+name)
+	a.stoppedNow = append(a.stoppedNow, name)
+	return a.stopNowErr
+}
+
+func TestProvisionerForceStopsVirtualMachine(t *testing.T) {
+	applier := &recordingApplier{}
+	provisioner := NewProvisioner("fjord-vms", "test-delete", applier)
+	vm := domain.VirtualMachine{ID: "platform-win-01"}
+	if err := provisioner.ForceStopVirtualMachine(context.Background(), vm); err != nil {
+		t.Fatalf("force stop: %v", err)
+	}
+	// Halted first, so the VM does not start again once its instance is gone.
+	if len(applier.runStrategies) != 1 || applier.runStrategies[0] != "Halted" || len(applier.stoppedNow) != 1 {
+		t.Fatalf("expected Halted then a stop with no grace, got %v %v", applier.runStrategies, applier.stoppedNow)
+	}
+
+	// An instance already gone is what a force stop wants.
+	applier.stopNowErr = fmt.Errorf("stop: %w", ErrVirtualMachineNotRunning)
+	if err := provisioner.ForceStopVirtualMachine(context.Background(), vm); err != nil {
+		t.Fatalf("a VM already off should not fail, got %v", err)
+	}
+	applier.stopNowErr = errors.New("boom")
+	if err := provisioner.ForceStopVirtualMachine(context.Background(), vm); err == nil {
+		t.Fatal("expected KubeVirt's error")
 	}
 }
