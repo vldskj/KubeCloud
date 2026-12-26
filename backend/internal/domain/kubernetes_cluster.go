@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -154,4 +155,59 @@ func parseKubernetesVersion(v string) (minor, patch int, ok bool) {
 	minor, _ = strconv.Atoi(parts[1])
 	patch, _ = strconv.Atoi(parts[2])
 	return minor, patch, true
+}
+
+// KubernetesCluster is a user's cluster. It keeps the address of its API until it is deleted.
+type KubernetesCluster struct {
+	ID          string `json:"id"`
+	ProjectID   string `json:"projectId"`
+	NetworkID   string `json:"networkId"`
+	NetworkName string `json:"networkName"`
+	SubnetID    string `json:"subnetId"`
+	SubnetName  string `json:"subnetName"`
+	Name        string `json:"name"`
+	// Version is the one the user wants. RunningVersion is that of the control plane, empty until it is up.
+	Version        string `json:"version"`
+	RunningVersion string `json:"runningVersion"`
+	// PrivateIP is the address of the API in the VPC.
+	PrivateIP string `json:"privateIp"`
+	// The workers' machine type, with the size it had when the cluster was made.
+	MachineTypeID string      `json:"machineTypeId"`
+	WorkerSize    MachineSize `json:"workerSize"`
+	WorkerCount   int         `json:"workerCount"`
+	Status        string      `json:"status"`
+	// Message is the cluster's own wording in status Error.
+	Message   string    `json:"message"`
+	CreatedAt time.Time `json:"createdAt"`
+
+	// Deleting is set once deleting was requested. Such a cluster cannot be changed any more.
+	Deleting bool `json:"-"`
+}
+
+// SetState works out the status from the control plane, nil when there is none.
+func (c *KubernetesCluster) SetState(state *KubernetesControlPlaneState) {
+	c.Status, c.RunningVersion, c.Message = KubernetesCreating, "", ""
+	if state != nil {
+		c.RunningVersion = state.Version
+	}
+	switch {
+	case c.Deleting:
+		c.Status = KubernetesDeleting
+	case state == nil || state.Version == "":
+	case !state.Ready:
+		c.Status, c.Message = KubernetesError, state.Message
+	case state.Version != c.Version:
+		c.Status = KubernetesUpgrading
+	default:
+		c.Status = KubernetesRunning
+	}
+}
+
+// CheckKubernetesWorkerSize says what is wrong with a machine type for workers.
+func CheckKubernetesWorkerSize(size MachineSize) error {
+	if size.CPU < MinKubernetesWorkerCPU || size.MemoryBytes < MinKubernetesWorkerMemoryBytes || size.RootDiskBytes < MinKubernetesWorkerDiskBytes {
+		return fmt.Errorf("%w: workers need at least %d vCPU, %d GB of memory and a %d GB disk", ErrInvalidKubernetesCluster,
+			MinKubernetesWorkerCPU, MinKubernetesWorkerMemoryBytes>>30, MinKubernetesWorkerDiskBytes>>30)
+	}
+	return nil
 }

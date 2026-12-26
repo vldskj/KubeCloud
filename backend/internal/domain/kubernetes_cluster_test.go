@@ -69,3 +69,25 @@ func TestParseKubernetesVersions(t *testing.T) {
 		}
 	}
 }
+
+func TestKubernetesClusterState(t *testing.T) {
+	up := KubernetesControlPlaneState{Ready: true, Version: "v1.36.0"}
+	down := KubernetesControlPlaneState{Version: "v1.36.0", Message: "why"}
+	for name, c := range map[string]struct {
+		cluster KubernetesCluster
+		state   *KubernetesControlPlaneState
+		want    string
+	}{
+		"no control plane yet": {KubernetesCluster{Version: "v1.36.0"}, nil, KubernetesCreating},
+		"first start":          {KubernetesCluster{Version: "v1.36.0"}, &KubernetesControlPlaneState{Message: "wait"}, KubernetesCreating},
+		"up":                   {KubernetesCluster{Version: "v1.36.0"}, &up, KubernetesRunning},
+		"newer wanted":         {KubernetesCluster{Version: "v1.37.0"}, &up, KubernetesUpgrading},
+		"went down":            {KubernetesCluster{Version: "v1.36.0"}, &down, KubernetesError},
+		"deleting":             {KubernetesCluster{Version: "v1.36.0", Deleting: true}, &up, KubernetesDeleting},
+	} {
+		c.cluster.SetState(c.state)
+		if c.cluster.Status != c.want || (c.cluster.Message != "") != (c.want == KubernetesError) {
+			t.Errorf("%s: %s %q", name, c.cluster.Status, c.cluster.Message)
+		}
+	}
+}

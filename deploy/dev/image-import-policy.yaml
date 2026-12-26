@@ -1,0 +1,52 @@
+# CDI downloads images in importer pods of its own, from the URL a user gave. The API checks where that URL leads
+# when the image is registered, but the name may lead elsewhere by the time of the download, so the pods themselves
+# may only reach public addresses and the cluster DNS.
+#
+# To take images from a server inside, add its range both to FJORD_IMAGE_ALLOWED_CIDRS and as another ipBlock here.
+# Public ranges in FJORD_RESERVED_CIDRS have to be added to the exceptions.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: image-import
+  namespace: fjord-vms
+spec:
+  podSelector:
+    matchLabels:
+      cdi.kubevirt.io: importer
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 198.18.0.0/15
+              - 224.0.0.0/4
+              - 240.0.0.0/4
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - ::/96
+              - 64:ff9b::/96
+              - 64:ff9b:1::/48
+              - fc00::/7
+              - fe80::/10
+              - ff00::/8

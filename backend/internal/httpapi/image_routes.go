@@ -85,6 +85,11 @@ func createImage(w http.ResponseWriter, r *http.Request, prober ImageProber, cac
 		switch {
 		case err == nil:
 			input.VirtualSizeBytes = &size
+		case errors.Is(err, imageprobe.ErrBlocked):
+			// Without the address, which would tell what a name inside resolves to.
+			log.Printf("image %q: %v", input.Name, err)
+			writeError(w, http.StatusBadRequest, "IMAGE_SOURCE_BLOCKED", "the image url leads to an internal address")
+			return
 		case errors.Is(err, imageprobe.ErrUnreachable):
 			writeError(w, http.StatusBadRequest, "IMAGE_SOURCE_UNREACHABLE", "the image url cannot be fetched: "+err.Error())
 			return

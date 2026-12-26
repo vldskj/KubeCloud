@@ -10,7 +10,8 @@ const (
 	loginWindow = 5 * time.Minute
 )
 
-// loginLock stops guessing a password. It is per user ID, so somebody can lock another out for a while on purpose.
+// loginLock stops guessing a password. It counts per user ID, and apart from that per browser the user has logged in
+// with (known_browser.go). Not per address: behind a load balancer everybody may come from the same one.
 type loginLock struct {
 	mu  sync.Mutex
 	now func() time.Time

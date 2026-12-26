@@ -173,3 +173,32 @@ func TestVPCDNS(t *testing.T) {
 		}
 	}
 }
+
+func TestImageAllowedPrefixes(t *testing.T) {
+	if prefixes, err := Load().ImageAllowedPrefixes(); err != nil || len(prefixes) != 0 {
+		t.Errorf("default: %v %v, want none", prefixes, err)
+	}
+	t.Setenv("FJORD_IMAGE_ALLOWED_CIDRS", "10.1.2.0/24, 192.168.7.9/32")
+	if prefixes, err := Load().ImageAllowedPrefixes(); err != nil || len(prefixes) != 2 || prefixes[1].String() != "192.168.7.9/32" {
+		t.Errorf("got %v %v", prefixes, err)
+	}
+	t.Setenv("FJORD_IMAGE_ALLOWED_CIDRS", "images.example")
+	if _, err := Load().ImageAllowedPrefixes(); err == nil {
+		t.Error("a name was accepted")
+	}
+}
+
+func TestKubernetes(t *testing.T) {
+	if versions, limit, err := Load().Kubernetes(); err != nil || len(versions) != 0 || limit != 5 {
+		t.Errorf("default: %v, %d, %v", versions, limit, err)
+	}
+	t.Setenv("FJORD_KUBERNETES_VERSIONS", "v1.36.0,v1.37.0")
+	t.Setenv("FJORD_KUBERNETES_MAX_CLUSTERS", "2")
+	if versions, limit, err := Load().Kubernetes(); err != nil || strings.Join(versions, " ") != "v1.37.0 v1.36.0" || limit != 2 {
+		t.Errorf("set: %v, %d, %v", versions, limit, err)
+	}
+	t.Setenv("FJORD_KUBERNETES_MAX_CLUSTERS", "many")
+	if _, _, err := Load().Kubernetes(); err == nil {
+		t.Error("took a limit that is no number")
+	}
+}

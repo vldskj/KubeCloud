@@ -45,6 +45,9 @@ spec:
     spec:
       backoffLimit: 2
       template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: fjord-postgres-backup # lets it reach the database, see dev/network-policies.yaml
         spec:
           restartPolicy: Never
           containers:

@@ -75,6 +75,7 @@ func (a *DynamicApplier) Apply(ctx context.Context, resource map[string]any) err
 	created, err := resourceClient.Create(ctx, obj, v1.CreateOptions{})
 	if err == nil {
 		obj.SetResourceVersion(created.GetResourceVersion())
+		obj.SetUID(created.GetUID())
 		return nil
 	}
 	if !apierrors.IsAlreadyExists(err) {
@@ -92,6 +93,7 @@ func (a *DynamicApplier) Apply(ctx context.Context, resource map[string]any) err
 			return fmt.Errorf("%s %s is still being deleted", gvr.Resource, name)
 		}
 		obj.SetResourceVersion(current.GetResourceVersion())
+		obj.SetUID(current.GetUID())
 		_, err = resourceClient.Update(ctx, obj, v1.UpdateOptions{})
 		return err
 	})
@@ -527,6 +529,8 @@ func resourceMapping(resource map[string]any) (schema.GroupVersionResource, bool
 		return schema.GroupVersionResource{Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshots"}, true, nil
 	case apiVersion == "v1" && kind == "PersistentVolumeClaim":
 		return schema.GroupVersionResource{Version: "v1", Resource: "persistentvolumeclaims"}, true, nil
+	case apiVersion == "v1" && kind == "Secret":
+		return schema.GroupVersionResource{Version: "v1", Resource: "secrets"}, true, nil
 	case apiVersion == "v1" && kind == "ConfigMap":
 		return schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}, true, nil
 	case apiVersion == "kubevirt.io/v1" && kind == "VirtualMachine":

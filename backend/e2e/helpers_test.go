@@ -84,10 +84,14 @@ func (e *env) login(id, password string) (*http.Cookie, error) {
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK || len(resp.Cookies()) != 1 {
-		return nil, fmt.Errorf("%d: %s", resp.StatusCode, raw)
+	if resp.StatusCode == http.StatusOK {
+		for _, cookie := range resp.Cookies() {
+			if cookie.Name == "fjord_session" {
+				return cookie, nil
+			}
+		}
 	}
-	return resp.Cookies()[0], nil
+	return nil, fmt.Errorf("%d: %s", resp.StatusCode, raw)
 }
 
 // apiClient gives up on an API that does not answer, so that no test waits for ever. The slowest requests change
@@ -388,7 +392,9 @@ func (c *console) waitFor(timeout time.Duration, subs ...string) string {
 }
 
 // login waits for the guest to boot and logs in as cirros.
-func (c *console) login() {
+func (c *console) login() { c.loginAs("cirros", "gocubsgo") }
+
+func (c *console) loginAs(user, password string) {
 	deadline := time.Now().Add(4 * time.Minute)
 	for time.Now().Before(deadline) {
 		c.buf.Reset()
@@ -399,11 +405,11 @@ func (c *console) login() {
 		case "login:":
 			time.Sleep(time.Second)
 			c.buf.Reset()
-			c.send("cirros\n")
+			c.send(user + "\n")
 			if c.waitFor(10*time.Second, "assword:") == "" {
 				continue
 			}
-			c.send("gocubsgo\n")
+			c.send(password + "\n")
 			if c.waitFor(20*time.Second, "$ ") != "" {
 				return
 			}

@@ -89,6 +89,17 @@ unknown_to_main() {
   done
 }
 
+# Flux applies what it fetched last as soon as it is resumed, which would bring back the version before.
+fetched_by_flux() {
+  local source=$1 revision=$2 _
+  k -n flux-system annotate --overwrite "$source" "reconcile.fluxcd.io/requestedAt=$(date +%s)" >/dev/null
+  for _ in $(seq 1 45); do
+    [ "$(k -n flux-system get "$source" -o 'jsonpath={.status.artifact.revision}')" != "$revision" ] || return 0
+    sleep "${FJORD_POLL_SECONDS:-2}"
+  done
+  return 1
+}
+
 finish() {
   local branch held resume left
   held=$(holder)
@@ -104,6 +115,8 @@ finish() {
   rollout
   resume=$(flux get -o 'jsonpath={.metadata.annotations.fjord-cloud\.io/trial-resume}')
   if [ "$resume" = true ]; then
+    fetched_by_flux gitrepository/fjord "deploy@sha1:$(git rev-parse origin/deploy)" ||
+      fail "main runs, but Flux has not fetched it yet and stays stopped; run this again"
     flux patch --type=merge -p '{"spec":{"suspend":false}}' >/dev/null
   fi
   flux annotate fjord-cloud.io/trial- fjord-cloud.io/trial-resume- >/dev/null

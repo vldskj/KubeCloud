@@ -103,6 +103,9 @@ FJORD_OVN_EXTERNAL_NETWORK=ovn-vpc-external-network
 # Ranges a VPC CIDR must not overlap. The default covers the Cilium pod, service and kube-ovn
 # internal ranges; add the node network when NAT egress uses it.
 FJORD_RESERVED_CIDRS=10.244.0.0/16,10.96.0.0/12,10.16.0.0/16,100.64.0.0/16
+# Internal ranges image URLs may lead to, such as an image server's; by default only public addresses. The pods that
+# download images are held to the same by deploy/dev/image-import-policy.yaml, so add the range there too.
+FJORD_IMAGE_ALLOWED_CIDRS=
 # DNS servers for VMs on a VPC subnet. A VPC cannot reach the cluster DNS service, so set a resolver the
 # VPC can reach (through the NAT gateway for public subnets). Empty keeps the cluster DNS.
 FJORD_VM_DNS_SERVERS=10.0.0.2
@@ -130,6 +133,9 @@ FJORD_CONTAINER_NAMESPACE=fjord-containers
 
 A VM on a subnet uses that subnet as its only NIC and as the launcher pod's default network, so the guest
 gets the subnet gateway as its default route over DHCP.
+
+A VM without a subnet is on the cluster's pod network. It reaches public addresses and the cluster DNS only, no private
+ranges such as an office network, and nothing connects to it (`deploy/dev/network-policies.yaml`). Its console works.
 
 A VPC takes a private CIDR from /16 to /28 (inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16)
 that must not overlap `FJORD_RESERVED_CIDRS`; its subnets must fall inside it.
@@ -256,6 +262,19 @@ COMMIT;
 SQL
 ```
 
+### HTTPS
+
+The console is served over HTTP until there is a certificate for its address. Then it is on HTTPS too, on node port
+30443. Restart `fjord-web` when the certificate is new or renewed:
+
+```bash
+kubectl -n fjord-system create secret tls fjord-web-tls --cert=<chain>.crt --key=<key>.key
+kubectl -n fjord-system rollout restart deploy/fjord-web
+```
+
+HTTP stays open next to it. Once users reach the console over HTTPS on port 443, set `FJORD_HTTPS_ONLY=true` on
+`fjord-web`, which sends HTTP there.
+
 ## Test Cluster Development
 
 The current test cluster runs on `cloudia@192.168.160.81`. Dev-only cluster
@@ -265,6 +284,7 @@ manifests are in `deploy/dev`:
 kubectl apply -f deploy/dev/fjord-namespaces.yaml
 kubectl apply -f deploy/dev/postgres.yaml
 kubectl apply -f deploy/dev/bootstrap-admin.yaml
+kubectl apply -f deploy/dev/image-import-policy.yaml
 ```
 
 On the control-plane VM, the backend can run against the cluster Postgres through

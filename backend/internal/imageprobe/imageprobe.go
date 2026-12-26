@@ -7,7 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
+	"slices"
+	"syscall"
 	"time"
 )
 
@@ -18,17 +22,61 @@ var ErrUnknownFormat = errors.New("image is not qcow2")
 // ErrUnreachable is returned when the image URL cannot be fetched: a network error or an HTTP error status.
 var ErrUnreachable = errors.New("image url cannot be fetched")
 
+// ErrBlocked is returned when the image URL leads to an address images may not come from.
+var ErrBlocked = errors.New("image url leads to an internal address")
+
 // qcow2 header: magic "QFI\xfb" at offset 0, big-endian virtual size in bytes at offset 24.
 const qcow2HeaderLen = 32
 
 var qcow2Magic = []byte{'Q', 'F', 'I', 0xfb}
 
-type Prober struct {
-	client *http.Client
+// internal is what neither netip.Addr.IsPrivate nor IsGlobalUnicast tells apart from public addresses.
+var internal = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"), // shared, such as kube-ovn's join subnet
+	netip.MustParsePrefix("198.18.0.0/15"), // the VPCs' DNS servers
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::/96"),
+	netip.MustParsePrefix("64:ff9b::/96"), // NAT64: an IPv4 address inside
+	netip.MustParsePrefix("64:ff9b:1::/48"),
 }
 
-func New() *Prober {
-	return &Prober{client: &http.Client{Timeout: 15 * time.Second}}
+type Prober struct {
+	client            *http.Client
+	reserved, allowed []netip.Prefix
+}
+
+// New returns a prober that connects only to public addresses outside reserved, and to allowed ones.
+func New(reserved, allowed []netip.Prefix) *Prober {
+	p := &Prober{reserved: reserved, allowed: allowed}
+	// Checked on every connection with the address it goes to, so neither a name that resolves to an internal
+	// address nor a redirect gets around it.
+	dialer := &net.Dialer{Timeout: 10 * time.Second, Control: func(_, address string, _ syscall.RawConn) error {
+		to, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return err
+		}
+		if !p.mayReach(to.Addr()) {
+			return fmt.Errorf("%w: %s", ErrBlocked, to.Addr())
+		}
+		return nil
+	}}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = dialer.DialContext
+	transport.Proxy = nil // the check would see the proxy's address only
+	p.client = &http.Client{Timeout: 15 * time.Second, Transport: transport}
+	return p
+}
+
+func (p *Prober) mayReach(address netip.Addr) bool {
+	address = address.Unmap().WithZone("")
+	in := func(prefixes []netip.Prefix) bool {
+		return slices.ContainsFunc(prefixes, func(prefix netip.Prefix) bool { return prefix.Contains(address) })
+	}
+	if in(p.allowed) {
+		return true
+	}
+	return address.IsGlobalUnicast() && !address.IsPrivate() && !in(internal) && !in(p.reserved)
 }
 
 // VirtualSize fetches the first bytes of the image with a range request and returns the qcow2 virtual size.
@@ -39,6 +87,9 @@ func (p *Prober) VirtualSize(ctx context.Context, url string) (int64, error) {
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", qcow2HeaderLen-1))
 	resp, err := p.client.Do(req)
+	if errors.Is(err, ErrBlocked) {
+		return 0, err
+	}
 	if err != nil {
 		return 0, fmt.Errorf("%w: %v", ErrUnreachable, err)
 	}

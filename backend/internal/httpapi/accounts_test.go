@@ -287,6 +287,18 @@ func (a accountTest) login(id, password string) *httptest.ResponseRecorder {
 	return a.send("", "POST", "/api/v1/auth/login", fmt.Sprintf(`{"id":%q,"password":%q}`, id, password))
 }
 
+// cookie returns the cookie an answer sets.
+func (a accountTest) cookie(w *httptest.ResponseRecorder, name string) *http.Cookie {
+	a.t.Helper()
+	for _, c := range w.Result().Cookies() {
+		if c.Name == name {
+			return c
+		}
+	}
+	a.t.Fatalf("no cookie %s in %v", name, w.Result().Cookies())
+	return nil
+}
+
 var pathParam = regexp.MustCompile(`\{[^}]+\}`)
 
 // Every route of the real API is asked for as everybody. The rules are written down here a second time, so that a new
@@ -402,16 +414,19 @@ func TestLogin(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"displayName":"Name member"`) {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
-	cookie := w.Result().Cookies()[0]
+	cookie := a.cookie(w, sessionCookie)
 	if !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteLaxMode || cookie.Path != "/" || !cookie.Expires.IsZero() || len(cookie.Value) < 43 {
 		t.Errorf("%+v", cookie)
+	}
+	if browser := a.cookie(w, browserCookie); !browser.HttpOnly || !browser.Secure || browser.Path != "/api/v1/auth" || browser.MaxAge != 180*24*3600 || strings.Contains(browser.Value, "member") {
+		t.Errorf("%+v", browser)
 	}
 	stored := hashToken(cookie.Value)
 	if a.store.sessions[stored] != "member" || a.store.sessions[cookie.Value] != "" || !a.store.expires[stored].Equal(now.Add(8*time.Hour)) {
 		t.Error("the session is not stored by its hash for 8 hours")
 	}
 	w = a.send("", "POST", "/api/v1/auth/login", `{"id":"member","password":"`+testPassword+`","remember":true}`)
-	cookie = w.Result().Cookies()[0]
+	cookie = a.cookie(w, sessionCookie)
 	week := now.Add(7 * 24 * time.Hour)
 	if cookie.Expires.Unix() != week.Unix() || !a.store.expires[hashToken(cookie.Value)].Equal(week) {
 		t.Errorf("remembered until %v", cookie.Expires)
@@ -426,7 +441,7 @@ func TestLogin(t *testing.T) {
 	}
 
 	w = a.send("member", "POST", "/api/v1/auth/logout", "")
-	if w.Code != 204 || w.Result().Cookies()[0].MaxAge >= 0 {
+	if cookies := w.Result().Cookies(); w.Code != 204 || len(cookies) != 1 || cookies[0].Name != sessionCookie || cookies[0].MaxAge >= 0 { // the browser stays known
 		t.Errorf("logout: %d %v", w.Code, w.Result().Cookies())
 	}
 	a.want(a.send("member", "GET", "/api/v1/auth/me", ""), 401, "LOGIN_REQUIRED")
@@ -459,6 +474,137 @@ func TestLoginLock(t *testing.T) {
 	now = now.Add(2 * time.Second)
 	if w := a.login("member", testPassword); w.Code != 200 {
 		t.Errorf("after the lock: %d", w.Code)
+	}
+}
+
+// loginFrom logs in with the cookies of a browser and keeps the ones it gets.
+func (a accountTest) loginFrom(browser map[string]string, id, password string) *httptest.ResponseRecorder {
+	a.t.Helper()
+	var cookies []string
+	for name, value := range browser {
+		cookies = append(cookies, name+"="+value)
+	}
+	w := a.send("", "POST", "/api/v1/auth/login", fmt.Sprintf(`{"id":%q,"password":%q}`, id, password), "Cookie", strings.Join(cookies, "; "))
+	for _, c := range w.Result().Cookies() {
+		browser[c.Name] = c.Value
+	}
+	return w
+}
+
+func TestOthersCannotLockOutAKnownBrowser(t *testing.T) {
+	a := newAccountTest(t, reached, AccountOptions{})
+	mine := map[string]string{}
+	if w := a.loginFrom(mine, "member", testPassword); w.Code != 200 || mine[browserCookie] == "" {
+		t.Fatalf("first login: %d, cookies %v", w.Code, mine)
+	}
+	for range 10 {
+		a.want(a.login("member", "wrong password"), 401, "LOGIN_FAILED")
+	}
+	a.want(a.login("member", testPassword), 429, "LOGIN_LOCKED")
+	if w := a.loginFrom(mine, "member", testPassword); w.Code != 200 {
+		t.Errorf("a known browser while others are locked: %d", w.Code)
+	}
+	a.want(a.login("member", testPassword), 429, "LOGIN_LOCKED") // that login gives nobody else new tries
+	a.want(a.loginFrom(map[string]string{browserCookie: "made.up"}, "member", testPassword), 429, "LOGIN_LOCKED")
+
+	// The cookie is for its user only.
+	for range 10 {
+		a.want(a.login("outsider", "wrong password"), 401, "LOGIN_FAILED")
+	}
+	a.want(a.loginFrom(map[string]string{browserCookie: mine[browserCookie]}, "outsider", testPassword), 429, "LOGIN_LOCKED")
+	// Nor does it tell whether there is such a user.
+	for range 10 {
+		a.want(a.loginFrom(map[string]string{browserCookie: mine[browserCookie]}, "nobody", testPassword), 401, "LOGIN_FAILED")
+	}
+	a.want(a.loginFrom(map[string]string{browserCookie: mine[browserCookie]}, "nobody", testPassword), 429, "LOGIN_LOCKED")
+}
+
+// Without a user there is no hash to sign with, and a cookie signed with an empty one must not give new tries: that
+// would tell that there is no such user.
+func TestNoKnownBrowserOfNobody(t *testing.T) {
+	a := newAccountTest(t, reached, AccountOptions{})
+	try := func(i int) *httptest.ResponseRecorder {
+		forged := browserValue("nobody", "", fmt.Sprintf("nonce%d", i), time.Now().Add(time.Hour))
+		return a.loginFrom(map[string]string{browserCookie: forged}, "nobody", testPassword)
+	}
+	for i := range 10 {
+		a.want(try(i), 401, "LOGIN_FAILED")
+	}
+	a.want(try(10), 429, "LOGIN_LOCKED")
+}
+
+func TestKnownBrowsersAreCountedApart(t *testing.T) {
+	a := newAccountTest(t, reached, AccountOptions{})
+	one, two := map[string]string{}, map[string]string{}
+	a.loginFrom(one, "member", testPassword)
+	a.loginFrom(two, "member", testPassword)
+	for range 20 {
+		a.want(a.loginFrom(one, "member", "wrong password"), 401, "LOGIN_FAILED")
+	}
+	a.want(a.loginFrom(one, "member", testPassword), 429, "LOGIN_LOCKED")
+	if w := a.loginFrom(two, "member", testPassword); w.Code != 200 {
+		t.Errorf("the other browser: %d", w.Code)
+	}
+}
+
+func TestKnownBrowserCookies(t *testing.T) {
+	now := time.Now()
+	a := newAccountTest(t, reached, AccountOptions{Now: func() time.Time { return now }})
+	mine := map[string]string{}
+	a.loginFrom(mine, "member", testPassword)
+	lock := func() {
+		for range 10 {
+			a.want(a.login("member", "wrong password"), 401, "LOGIN_FAILED")
+		}
+	}
+	login := func(cookies string) *httptest.ResponseRecorder {
+		return a.send("", "POST", "/api/v1/auth/login", `{"id":"member","password":"`+testPassword+`"}`, "Cookie", cookies)
+	}
+	lock()
+	good := browserCookie + "=" + mine[browserCookie]
+	if w := login(browserCookie + "=planted; " + good); w.Code != 200 {
+		t.Errorf("with a planted cookie before the real one: %d", w.Code)
+	}
+	now = now.Add(browserIsKnown + time.Second)
+	lock()
+	a.want(login(good), 429, "LOGIN_LOCKED") // kept for longer than it is good for
+
+	for _, w := range []*httptest.ResponseRecorder{a.login("gone", testPassword), a.login("outsider", "wrong password")} {
+		if w.Code != 401 || len(w.Result().Cookies()) != 0 {
+			t.Errorf("a failed login: %d, cookies %v", w.Code, w.Result().Cookies())
+		}
+	}
+}
+
+func TestKnownBrowserHasALimitToo(t *testing.T) {
+	a := newAccountTest(t, reached, AccountOptions{})
+	mine := map[string]string{}
+	a.loginFrom(mine, "member", testPassword)
+	// Its own ten, and then the ten of everybody.
+	for range 20 {
+		a.want(a.loginFrom(mine, "member", "wrong password"), 401, "LOGIN_FAILED")
+	}
+	a.want(a.loginFrom(mine, "member", testPassword), 429, "LOGIN_LOCKED")
+}
+
+func TestNewPasswordEndsKnownBrowsers(t *testing.T) {
+	a := newAccountTest(t, reached, AccountOptions{})
+	old := map[string]string{}
+	a.loginFrom(old, "member", testPassword)
+	w := a.send("member", "PUT", "/api/v1/auth/password", `{"current":"`+testPassword+`","new":"a new password"}`)
+	here := map[string]string{}
+	for _, c := range w.Result().Cookies() {
+		here[c.Name] = c.Value
+	}
+	if w.Code != 204 || here[browserCookie] == "" {
+		t.Fatalf("change: %d, cookies %v", w.Code, here)
+	}
+	for range 10 {
+		a.want(a.login("member", "wrong password"), 401, "LOGIN_FAILED")
+	}
+	a.want(a.loginFrom(old, "member", "a new password"), 429, "LOGIN_LOCKED")
+	if w := a.loginFrom(here, "member", "a new password"); w.Code != 200 {
+		t.Errorf("the browser the password was changed in: %d", w.Code)
 	}
 }
 

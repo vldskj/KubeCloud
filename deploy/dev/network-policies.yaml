@@ -1,0 +1,85 @@
+# Who may connect to the database and to the API. Pods of other namespaces, among them VMs on the default pod
+# network, have no business there. A node reaches the pods it runs all the same, for health checks and port-forward.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: fjord-postgres
+  namespace: fjord-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: fjord-postgres
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        # The backup before a start runs in the API's pod.
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: fjord-api
+        # The daily one.
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: fjord-postgres-backup
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: fjord-api
+  namespace: fjord-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: fjord-api
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: fjord-web
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# A VM without a subnet is on the cluster's own network. It gets out to public addresses and the cluster DNS, and
+# nothing connects to it; its console goes through the node. VMs on a subnet are not on this network, so this does
+# not concern them: their VPC's security groups and gateway do.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: fjord-vms-on-pod-network
+  namespace: fjord-vms
+spec:
+  podSelector:
+    matchLabels:
+      kubevirt.io: virt-launcher
+  policyTypes: ["Ingress", "Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 198.18.0.0/15
+              - 224.0.0.0/4
+              - 240.0.0.0/4

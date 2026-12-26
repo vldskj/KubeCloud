@@ -9,6 +9,7 @@ import (
 )
 
 type Applier interface {
+	// Apply creates resource or updates the one with its name. It sets the object's UID in resource.
 	Apply(ctx context.Context, resource map[string]any) error
 	Delete(ctx context.Context, resource map[string]any) error
 	// Ensure creates resource unless one with its name exists, which it leaves as it is. One that is being
@@ -90,7 +91,19 @@ func (p *Provisioner) CreateVirtualMachine(ctx context.Context, plan domain.Virt
 	if err := p.applier.Apply(ctx, resources.DataVolume); err != nil {
 		return err
 	}
-	return p.applier.Apply(ctx, resources.VirtualMachine)
+	if err := p.applier.Apply(ctx, resources.VirtualMachine); err != nil || resources.FirstBoot == nil {
+		return err
+	}
+	// Made after the VM, whose pod waits for it, so the cluster deletes it with the VM and the API needs no right
+	// to read or delete Secrets.
+	vm := resources.VirtualMachine["metadata"].(map[string]any)
+	resources.FirstBoot["metadata"].(map[string]any)["ownerReferences"] = []any{map[string]any{
+		"apiVersion": resources.VirtualMachine["apiVersion"],
+		"kind":       resources.VirtualMachine["kind"],
+		"name":       vm["name"],
+		"uid":        vm["uid"],
+	}}
+	return p.applier.Apply(ctx, resources.FirstBoot)
 }
 
 func (p *Provisioner) DeleteVirtualMachine(ctx context.Context, vm domain.VirtualMachine) error {

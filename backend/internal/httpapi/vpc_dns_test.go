@@ -148,7 +148,7 @@ func newDNSFixture(subnets ...string) *dnsFixture {
 	return f
 }
 
-func (f *dnsFixture) restart() { f.router, _, f.sync, _ = NewRouterWithSyncs(f.deps) }
+func (f *dnsFixture) restart() { f.router, _, f.sync, _, _ = NewRouterWithSyncs(f.deps) }
 
 // calls returns the DNS calls since the last time.
 func (f *dnsFixture) calls() []string {

@@ -438,6 +438,8 @@ type Dependencies struct {
 	SnapshotStateReader SnapshotStateReader
 	// Containers runs containers; nil turns them off.
 	Containers ContainerCluster
+	// Kubernetes runs users' Kubernetes clusters; nil turns them off.
+	Kubernetes *Kubernetes
 }
 
 func NewRouter(version string, store Store) http.Handler {
@@ -463,13 +465,13 @@ func NewRouterWithProvisionerStatusReaderAndConsoleStreamer(version string, stor
 }
 
 func NewRouterWithDependencies(deps Dependencies) http.Handler {
-	router, _, _, _ := NewRouterWithSyncs(deps)
+	router, _, _, _, _ := NewRouterWithSyncs(deps)
 	return router
 }
 
-// NewRouterWithSyncs also returns the loops that keep load balancers, DNS servers and containers up to date. They
+// NewRouterWithSyncs also returns the loops that keep load balancers, DNS servers, containers and Kubernetes clusters up to date. They
 // share the VPC locks of the router's handlers, so no two change a VPC at the same time.
-func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VPCDNSSync, *ContainerSync) {
+func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VPCDNSSync, *ContainerSync, *KubernetesSync) {
 	version := deps.Version
 	store := deps.Store
 	provisioner := deps.Provisioner
@@ -524,6 +526,9 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 			"snapshots": snapshotsAvailable(r.Context(), deps.SnapshotStateReader),
 			// The console hides containers when this is false.
 			"containers": containersAvailable(r.Context(), deps),
+			// The console hides Kubernetes clusters when this is false, and offers these versions.
+			"kubernetes":         kubernetesAvailable(r.Context(), deps),
+			"kubernetesVersions": kubernetesVersions(deps),
 		})
 	})
 
@@ -1296,6 +1301,8 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 				writeError(w, http.StatusConflict, "SUBNET_HAS_LOAD_BALANCERS", "subnet still has load balancers")
 			case errors.Is(err, storepkg.ErrSubnetHasContainers):
 				writeError(w, http.StatusConflict, "SUBNET_HAS_CONTAINERS", "subnet still has containers")
+			case errors.Is(err, storepkg.ErrSubnetHasKubernetes):
+				writeError(w, http.StatusConflict, "SUBNET_HAS_KUBERNETES_CLUSTERS", "subnet still has kubernetes clusters")
 			case errors.Is(err, storepkg.ErrSubnetHostsNATGateway):
 				writeError(w, http.StatusConflict, "SUBNET_HOSTS_NAT_GATEWAY", "subnet hosts the vpc nat gateway; delete the other public subnets first")
 			default:
@@ -1315,11 +1322,14 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 	loadBalancers.register(router)
 	containers := newContainerSync(store, networkProvisioner, deps.Containers, locks, deps.VPCDNS)
 	containerRoutes{deps, store, networkProvisioner, locks, loadBalancers, containers}.register(router)
+	kubernetes := newKubernetesSync(store, deps.Kubernetes, locks)
+	kubernetesRoutes{deps, store, locks, deps.Kubernetes, kubernetes}.register(router)
 
 	return router,
 		&LoadBalancerSync{routes: loadBalancers, failures: failureLog{"load balancer sync", map[string]time.Time{}}, waited: map[string]int{}},
 		&VPCDNSSync{dns: dns, vms: provisioner, failures: failureLog{"dns sync", map[string]time.Time{}}},
-		containers
+		containers,
+		kubernetes
 }
 
 var linuxUsername = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)

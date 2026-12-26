@@ -6,6 +6,10 @@ data of every user cluster is in Kamaji's etcd, so a merge or a rollback must no
 
 The API needs no restart when Kamaji is installed later: it looks for the TenantControlPlane CRD each time.
 
+The feature is off until the API has `FJORD_KUBERNETES_VERSIONS`, such as `v1.37.0,v1.36.0`; changing it needs a
+restart. This Kamaji runs versions up to v1.37. `FJORD_KUBERNETES_MAX_CLUSTERS` (default 5) is for all projects
+together.
+
 ```bash
 helm repo add jetstack https://charts.jetstack.io
 helm repo add clastix https://clastix.github.io/charts

@@ -108,6 +108,15 @@ func TestApplyControlPlaneWrites(t *testing.T) {
 	if version, _, _ := unstructured.NestedString(made.Object, "spec", "kubernetes", "version"); version != "v1.37.0" {
 		t.Errorf("version %q", version)
 	}
+	client.PrependReactor("update", "*", refuse)
+	cp.Version = "v1.38.0"
+	if err := c.Apply(ctx, cp); !errors.Is(err, ErrControlPlaneRefused) {
+		t.Errorf("refused: %v", err)
+	}
+	client.PrependReactor("get", "*", refuse)
+	if err := c.Apply(ctx, cp); err == nil || errors.Is(err, ErrControlPlaneRefused) {
+		t.Errorf("a failed read counts as refused: %v", err)
+	}
 }
 
 func TestTenantControlPlaneState(t *testing.T) {

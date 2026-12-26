@@ -331,14 +331,19 @@ func (a *accounts) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer a.doneHashing()
-	if !a.lock.try(request.ID) {
-		loginLocked(w)
-		return
-	}
 	user, hash, err := a.store.GetLogin(r.Context(), request.ID)
 	if err != nil && !errors.Is(err, storepkg.ErrNotFound) {
 		accountsUnavailable(w, "read user", err)
 		return
+	}
+	// A known browser that has used up its own tries is like any other.
+	count := a.knownBrowser(r, request.ID, hash)
+	if count == "" || !a.lock.try(count) {
+		count = request.ID
+		if !a.lock.try(count) {
+			loginLocked(w)
+			return
+		}
 	}
 	known := []byte(hash)
 	if err != nil {
@@ -364,7 +369,8 @@ func (a *accounts) login(w http.ResponseWriter, r *http.Request) {
 		accountsUnavailable(w, "create session", err)
 		return
 	}
-	a.lock.succeeded(request.ID)
+	a.lock.succeeded(count)
+	a.rememberBrowser(w, user.ID, hash)
 	cookie := a.cookie(value)
 	if request.Remember {
 		cookie.Expires = expires // otherwise it goes when the browser closes
@@ -451,6 +457,7 @@ func (a *accounts) changePassword(w http.ResponseWriter, r *http.Request) {
 		accountsUnavailable(w, "change password", err)
 		return
 	}
+	a.rememberBrowser(w, account.user.ID, hash)
 	w.WriteHeader(http.StatusNoContent)
 }
 

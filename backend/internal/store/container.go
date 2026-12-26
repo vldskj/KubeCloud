@@ -353,7 +353,7 @@ WHERE t.load_balancer_id = lb.id AND lb.project_id = $1 AND t.container_id = $2`
 }
 
 // ListSubnetReservedIPs lists the private IPs of a subnet that kube-ovn must not hand out: those of its load
-// balancers and containers, of the VPC's DNS server, and the ones users chose for VMs.
+// balancers and containers, of the VPC's DNS server, the ones users chose for VMs, and Kubernetes APIs.
 func (p *Postgres) ListSubnetReservedIPs(ctx context.Context, subnetID string) ([]string, error) {
 	return subnetReservedIPs(ctx, p.pool, subnetID)
 }
@@ -368,5 +368,7 @@ SELECT private_ip FROM (
   SELECT 3, network_id, private_ip FROM vpc_dns WHERE subnet_id = $1
   UNION ALL
   SELECT 4, vm_id, private_ip FROM vm_private_ips WHERE subnet_id = $1
+  UNION ALL
+  SELECT 5, id, private_ip FROM kubernetes_clusters WHERE subnet_id = $1
 ) held ORDER BY kind, id`, subnetID)
 }

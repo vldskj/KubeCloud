@@ -1,6 +1,7 @@
 package kubevirt
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -81,8 +82,7 @@ func TestBuildResourcesAddsCloudInitNoCloudWhenProvided(t *testing.T) {
 	if len(volumes) != 2 {
 		t.Fatalf("expected rootdisk and cloudinitdisk volumes, got %#v", volumes)
 	}
-	cloudInit := volumes[1].(map[string]any)["cloudInitNoCloud"].(map[string]any)
-	userData := cloudInit["userData"].(string)
+	userData := firstBootData(t, resources)
 	for _, want := range []string{
 		"#cloud-config",
 		"name: cloudia",
@@ -116,10 +116,7 @@ func TestBuildResourcesUsesCirrOSDefaultUserWithoutDuplicateUserBlock(t *testing
 
 	resources := BuildResources("fjord-vms", "test-delete", plan)
 
-	templateSpec := resources.VirtualMachine["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
-	volumes := templateSpec["volumes"].([]any)
-	cloudInit := volumes[1].(map[string]any)["cloudInitNoCloud"].(map[string]any)
-	userData := cloudInit["userData"].(string)
+	userData := firstBootData(t, resources)
 	if strings.Contains(userData, "name: cirros") {
 		t.Fatalf("expected CirrOS default user to avoid duplicate user block, got:\n%s", userData)
 	}
@@ -215,5 +212,55 @@ func TestCloudInitSwitchesLoginShellToBashWhenPresent(t *testing.T) {
 	}
 	if cirros := buildCloudInitUserData(domain.CloudInitConfig{Username: "cirros", Password: "pw"}); strings.Contains(cirros, "runcmd") {
 		t.Fatalf("CirrOS default user needs no shell change:\n%s", cirros)
+	}
+}
+
+// firstBootData returns the user data the VM's cloud-init disk gets from its Secret.
+func firstBootData(t *testing.T, r Resources) string {
+	t.Helper()
+	if r.FirstBoot == nil {
+		t.Fatal("no Secret with the first boot's data")
+	}
+	volumes := r.VirtualMachine["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["volumes"].([]any)
+	ref := volumes[1].(map[string]any)["cloudInitNoCloud"].(map[string]any)["secretRef"].(map[string]any)
+	metadata := r.FirstBoot["metadata"].(map[string]any)
+	if ref["name"] != metadata["name"] || metadata["namespace"] != "fjord-vms" {
+		t.Fatalf("the VM uses Secret %v, but it is %v", ref, metadata)
+	}
+	return r.FirstBoot["stringData"].(map[string]any)["userdata"].(string)
+}
+
+// Whoever may read VMs must not get their passwords with them.
+func TestVirtualMachineObjectHasNoPassword(t *testing.T) {
+	plan := domain.VirtualMachineProvisioningPlan{
+		VirtualMachine: domain.VirtualMachine{ID: "platform-web-01", ProjectID: "platform"},
+		CloudInit:      &domain.CloudInitConfig{Username: "dev", Password: "s3cret-pw"},
+	}
+	first, second := BuildResources("fjord-vms", "s", plan), BuildResources("fjord-vms", "s", plan)
+	object, err := json.Marshal(first.VirtualMachine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(object), "s3cret-pw") {
+		t.Errorf("the VM has the password: %s", object)
+	}
+	// The Secret of a deleted VM may still be there when one of the same name is made.
+	if a, b := first.FirstBoot["metadata"].(map[string]any)["name"], second.FirstBoot["metadata"].(map[string]any)["name"]; a == b {
+		t.Errorf("two VMs of one name share the Secret name %v", a)
+	}
+	plan.CloudInit = nil
+	if r := BuildResources("fjord-vms", "s", plan); r.FirstBoot != nil {
+		t.Errorf("a Secret without anything to put in: %v", r.FirstBoot)
+	}
+}
+
+func TestCloudInitAllowsPasswordLoginOnlyWithAPassword(t *testing.T) {
+	key := buildCloudInitUserData(domain.CloudInitConfig{Username: "dev", SSHPublicKey: "ssh-ed25519 AAAA dev"})
+	if !strings.Contains(key, "ssh_pwauth: false\n") || strings.Contains(key, "lock_passwd: false") {
+		t.Errorf("without a password:\n%s", key)
+	}
+	password := buildCloudInitUserData(domain.CloudInitConfig{Username: "dev", Password: "pw"})
+	if !strings.Contains(password, "ssh_pwauth: true\n") || !strings.Contains(password, "lock_passwd: false") {
+		t.Errorf("with a password:\n%s", password)
 	}
 }
