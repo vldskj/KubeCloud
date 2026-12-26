@@ -21,6 +21,21 @@ metadata:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
+  name: fjord-api-upload-proxy-ca
+  namespace: cdi
+rules:
+- apiGroups:
+  - ""
+  resourceNames:
+  - cdi-uploadproxy-signer-bundle
+  resources:
+  - configmaps
+  verbs:
+  - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
   name: fjord-api-containers
   namespace: fjord-containers
 rules:
@@ -106,6 +121,18 @@ rules:
   - update
   - patch
   - delete
+- apiGroups:
+  - subresources.kubevirt.io
+  resources:
+  - virtualmachineinstances/vnc
+  verbs:
+  - get
+- apiGroups:
+  - upload.cdi.kubevirt.io
+  resources:
+  - uploadtokenrequests
+  verbs:
+  - create
 - apiGroups:
   - ""
   resources:
@@ -252,6 +279,20 @@ rules:
   - pods/log
   verbs:
   - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fjord-api-upload-proxy-ca
+  namespace: cdi
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: fjord-api-upload-proxy-ca
+subjects:
+- kind: ServiceAccount
+  name: fjord-api
+  namespace: fjord-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -409,6 +450,8 @@ spec:
           value: 10.244.0.0/16,10.96.0.0/12,10.16.0.0/16,100.64.0.0/16,172.31.50.0/24
         - name: FJORD_VM_DNS_SERVERS
           value: 172.31.0.2
+        - name: FJORD_IMAGE_UPLOAD_MAX_BYTES
+          value: "21474836480"
         - name: POSTGRES_PASSWORD
           valueFrom:
             secretKeyRef:
@@ -440,7 +483,7 @@ spec:
           value: "true"
         - name: FJORD_OVN_EXTERNAL_NETWORK
           value: ovn-vpc-external-network
-        image: ghcr.io/vldskj/fjord-api:6d0d521316732c3e76f769351a6a9746965c7c89
+        image: ghcr.io/vldskj/fjord-api:fdeaaa87c37325932025dc08a16a68298ba96535
         imagePullPolicy: IfNotPresent
         name: api
         ports:
@@ -512,7 +555,7 @@ spec:
                 operator: DoesNotExist
             weight: 100
       containers:
-      - image: ghcr.io/vldskj/fjord-web:6d0d521316732c3e76f769351a6a9746965c7c89
+      - image: ghcr.io/vldskj/fjord-web:fdeaaa87c37325932025dc08a16a68298ba96535
         imagePullPolicy: IfNotPresent
         name: web
         ports:
