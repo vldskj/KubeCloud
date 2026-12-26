@@ -91,6 +91,14 @@ func TestAuditEntries(t *testing.T) {
 		writeError(w, http.StatusConflict, "BUSY", "busy")
 	})
 	inner.Get("/api/v1/projects/{projectID}/vms", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })
+	inner.Delete("/api/v1/projects/{projectID}/vms/{vmID}/cdroms/{index}", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	const subnets = "/api/v1/projects/{projectID}/networks/{networkID}/subnets"
+	inner.Post(subnets, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusCreated, map[string]any{"data": map[string]string{"id": "mine-net-a"}})
+	})
+	inner.Post("/api/v1/projects/{projectID}/vms/{vmID}/stop", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusAccepted, map[string]any{"data": map[string]string{"id": "v1"}})
+	})
 	a, audit := newAuditTest(t, inner)
 	const vms = "/api/v1/projects/{projectID}/vms"
 
@@ -100,6 +108,9 @@ func TestAuditEntries(t *testing.T) {
 	}{
 		"created":         {"member", "POST", "/api/v1/projects/mine/vms?password=hunter2", &domain.AuditEntry{UserID: "member", ProjectID: "mine", Action: "POST " + vms, TargetID: "mine-web", Status: 201}},
 		"failed":          {"member", "DELETE", "/api/v1/projects/mine/vms/v1", &domain.AuditEntry{UserID: "member", ProjectID: "mine", Action: "DELETE " + vms + "/{vmID}", TargetID: "v1", Status: 409, ErrorCode: "BUSY"}},
+		"of a VM":         {"member", "DELETE", "/api/v1/projects/mine/vms/v1/cdroms/0", &domain.AuditEntry{UserID: "member", ProjectID: "mine", Action: "DELETE " + vms + "/{vmID}/cdroms/{index}", TargetID: "v1/0", Status: 204}},
+		"created in one":  {"member", "POST", "/api/v1/projects/mine/networks/net/subnets", &domain.AuditEntry{UserID: "member", ProjectID: "mine", Action: "POST " + subnets, TargetID: "net/mine-net-a", Status: 201}},
+		"answers with it": {"member", "POST", "/api/v1/projects/mine/vms/v1/stop", &domain.AuditEntry{UserID: "member", ProjectID: "mine", Action: "POST " + vms + "/{vmID}/stop", TargetID: "v1", Status: 202}},
 		"refused change":  {"outsider", "DELETE", "/api/v1/projects/mine/vms/v1", &domain.AuditEntry{UserID: "outsider", ProjectID: "mine", Action: "DELETE " + vms + "/{vmID}", TargetID: "v1", Status: 404, ErrorCode: "PROJECT_NOT_FOUND"}},
 		"refused read":    {"outsider", "GET", "/api/v1/projects/mine/vms", &domain.AuditEntry{UserID: "outsider", ProjectID: "mine", Action: "GET " + vms, Status: 404, ErrorCode: "PROJECT_NOT_FOUND"}},
 		"admin only":      {"member", "GET", "/api/v1/admin/users", &domain.AuditEntry{UserID: "member", Action: "GET /api/v1/admin/users", Status: 403, ErrorCode: "ADMIN_REQUIRED"}},
