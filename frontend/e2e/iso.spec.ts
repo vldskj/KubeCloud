@@ -60,7 +60,7 @@ test("install a VM from an ISO, see its screen, and eject the ISO", async ({ pag
   await expect(page.getByText("접속 계정 (cloud-init)")).toHaveCount(0);
   await page.getByRole("radio", { name: "small" }).check();
   await page.getByRole("button", { name: "가상 머신 만들기" }).click();
-  await page.waitForURL(/\/vms\/[^/]+$/);
+  await page.waitForURL(/\/vms\/(?!new$)[^/]+$/);
   vmId = page.url().split("/").pop() ?? "";
   expect((await vm(request)).virtualMachine.installIsoAttached).toBe(true);
   await expect.poll(async () => (await vm(request)).runtimeStatus, { timeout: 8 * 60 * 1000 }).toBe("Running");

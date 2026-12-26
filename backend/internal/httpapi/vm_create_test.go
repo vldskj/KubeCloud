@@ -25,10 +25,12 @@ type recordingProvisioner struct {
 	dnsCalls     []string
 	roots        rootCalls
 	ejected      []string // vmID@cdrom index
+	createCtxErr error    // the state of CreateVirtualMachine's context
 }
 
-func (p *recordingProvisioner) CreateVirtualMachine(_ context.Context, plan domain.VirtualMachineProvisioningPlan) error {
+func (p *recordingProvisioner) CreateVirtualMachine(ctx context.Context, plan domain.VirtualMachineProvisioningPlan) error {
 	p.plans = append(p.plans, plan)
+	p.createCtxErr = ctx.Err()
 	return p.createErr
 }
 
@@ -325,5 +327,23 @@ func TestCreateVirtualMachineRejectsInvalidUsername(t *testing.T) {
 		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_USERNAME") {
 			t.Fatalf("username %q: got %d %s", name, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+// The browser may leave while a VM is being made, as when its page goes elsewhere. The VM is recorded by then, so
+// it is made in the cluster all the same, not left Provisioning with half its disks.
+func TestCreateVirtualMachineFinishesAfterTheClientLeaves(t *testing.T) {
+	store := &fakeCatalogStore{createdPlan: domain.VirtualMachineProvisioningPlan{
+		VirtualMachine: domain.VirtualMachine{ID: "platform-web-01", ProjectID: "platform", Name: "web-01", Status: "Provisioning"},
+	}}
+	provisioner := &recordingProvisioner{}
+	router := NewRouterWithProvisioner("test", store, provisioner)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/projects/platform/vms",
+		bytes.NewBufferString(`{"name":"web-01","imageId":"platform-cirros","machineTypeId":"small"}`)).WithContext(ctx)
+	router.ServeHTTP(httptest.NewRecorder(), req)
+	if len(provisioner.plans) != 1 || provisioner.createCtxErr != nil {
+		t.Fatalf("provisioned %d times, context %v", len(provisioner.plans), provisioner.createCtxErr)
 	}
 }

@@ -819,13 +819,15 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 		}
 		// The VM's new volumes exist before the VM so it can be created with them attached. Any failure
 		// below removes them again; the VM record stays as it always has.
-		newVolumes, code, err := createVolumes(r.Context(), store, provisioner, projectID, request.Volumes)
+		// From here on what is made must be finished or removed again, also when the client leaves meanwhile.
+		ctx := context.WithoutCancel(r.Context())
+		newVolumes, code, err := createVolumes(ctx, store, provisioner, projectID, request.Volumes)
 		if err != nil {
 			releaseIP()
 			writeVolumeError(w, code, err)
 			return
 		}
-		plan, err := store.CreateVirtualMachine(r.Context(), projectID, domain.CreateVirtualMachineInput{
+		plan, err := store.CreateVirtualMachine(ctx, projectID, domain.CreateVirtualMachineInput{
 			Name:             request.Name,
 			ImageID:          request.ImageID,
 			MachineTypeID:    request.MachineTypeID,
@@ -837,7 +839,7 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 			Boot:             boot,
 		})
 		if err != nil {
-			removeVolumes(r.Context(), store, provisioner, newVolumes)
+			removeVolumes(ctx, store, provisioner, newVolumes)
 			if !errors.Is(err, storepkg.ErrPrivateIPTaken) { // then it is another VM's
 				releaseIP()
 			}
@@ -875,9 +877,9 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 			return
 		}
 		for i := range newVolumes {
-			if err := store.AttachVolume(r.Context(), projectID, newVolumes[i].ID, plan.VirtualMachine.ID); err != nil {
+			if err := store.AttachVolume(ctx, projectID, newVolumes[i].ID, plan.VirtualMachine.ID); err != nil {
 				log.Printf("attach new volume %s to %s: %v", newVolumes[i].ID, plan.VirtualMachine.ID, err)
-				removeVolumes(r.Context(), store, provisioner, newVolumes)
+				removeVolumes(ctx, store, provisioner, newVolumes)
 				writeError(w, http.StatusInternalServerError, "VM_CREATE_FAILED", "failed to attach the new volumes")
 				return
 			}
@@ -886,12 +888,12 @@ func NewRouterWithSyncs(deps Dependencies) (http.Handler, *LoadBalancerSync, *VP
 		plan.Volumes = newVolumes
 		if plan.Subnet != nil && deps.VPCDNS {
 			// Without a server yet the VM starts with the outside servers; the sync loop changes it later.
-			_, err := store.GetVPCDNS(r.Context(), plan.Subnet.NetworkID)
+			_, err := store.GetVPCDNS(ctx, plan.Subnet.NetworkID)
 			plan.VPCDNS = err == nil
 		}
 		if provisioner != nil {
-			if err := provisioner.CreateVirtualMachine(r.Context(), plan); err != nil {
-				removeVolumes(r.Context(), store, provisioner, newVolumes)
+			if err := provisioner.CreateVirtualMachine(ctx, plan); err != nil {
+				removeVolumes(ctx, store, provisioner, newVolumes)
 				log.Printf("provision virtual machine %s: %v", plan.VirtualMachine.ID, err)
 				writeError(w, http.StatusBadGateway, "VM_PROVISION_FAILED", "failed to provision virtual machine")
 				return
