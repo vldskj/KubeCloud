@@ -38,7 +38,7 @@ audit_logs
   project_id   text                 -- 프로젝트 밖의 작업은 ''
   project_name text                 -- 기록할 때의 이름. 프로젝트 이름은 나중에 바뀌거나 없어질 수 있다
   action       text NOT NULL        -- 메서드와 경로 틀. 예: DELETE /api/v1/projects/{projectID}/vms/{vmID}
-  target_id    text                 -- 경로의 마지막 ID, 만들기는 응답의 data.id
+  target_id    text                 -- 경로의 ID, 만들기는 응답의 data.id. 다른 자원에 딸린 것은 "VPC/서브넷"처럼 잇는다
   status       int                  -- HTTP 상태. 0은 끝을 기록하지 못한 것
   error_code   text                 -- 예: ADMIN_REQUIRED
   count        int NOT NULL DEFAULT 1
